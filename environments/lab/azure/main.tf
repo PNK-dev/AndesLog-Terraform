@@ -20,13 +20,19 @@ resource "azurerm_resource_group" "main" {
   name     = "${local.prefix}-rg"
   location = var.azure_location
   tags     = merge(local.common_tags, { Purpose = "resource-group" })
+
+  # Deleting the group cascades into its storage accounts, including ones
+  # retained outside Terraform's state. The guided teardown detaches it first.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # The retained Azure Files account lives in this pre-existing resource group.
 # Adopt the group when that account is selected so a fresh HCP state does not
 # try to create a conflicting group. lab.ps1 removes it from state on Destroy.
 import {
-  for_each = var.enable_remote_access && !var.create_files_storage_account ? { retained = true } : {}
+  for_each = (var.enable_remote_access && !var.create_files_storage_account) || var.adopt_retained_data ? { retained = true } : {}
   to       = azurerm_resource_group.main
   id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg"
 }
@@ -49,10 +55,11 @@ resource "azurerm_subnet" "gateway" {
 }
 
 resource "azurerm_subnet" "private" {
-  name                 = "snet-private"
-  resource_group_name  = azurerm_resource_group.main.name
-  virtual_network_name = azurerm_virtual_network.main.name
-  address_prefixes     = ["10.20.11.0/24"]
+  name                              = "snet-private"
+  resource_group_name               = azurerm_resource_group.main.name
+  virtual_network_name              = azurerm_virtual_network.main.name
+  address_prefixes                  = ["10.20.11.0/24"]
+  private_endpoint_network_policies = "NetworkSecurityGroupEnabled"
 }
 
 resource "azurerm_subnet" "dns_inbound" {
@@ -78,6 +85,15 @@ resource "azurerm_private_dns_resolver" "main" {
   location            = azurerm_resource_group.main.location
   virtual_network_id  = azurerm_virtual_network.main.id
   tags                = merge(local.common_tags, { Purpose = "private-dns-resolution" })
+
+  # Subnet creation updates the parent VNet. Azure rejects resolver creation
+  # while the VNet is Updating, even when Terraform already has its ID.
+  depends_on = [
+    azurerm_subnet.gateway,
+    azurerm_subnet.private,
+    azurerm_subnet.dns_inbound,
+    azurerm_subnet_network_security_group_association.files_primary,
+  ]
 }
 
 resource "azurerm_private_dns_resolver_inbound_endpoint" "main" {
@@ -226,8 +242,20 @@ resource "azurerm_storage_account" "backups" {
   public_network_access           = "Enabled"
   shared_access_key_enabled       = false
   default_to_oauth_authentication = true
+  local_user_enabled              = false
+  cross_tenant_replication_enabled = false
 
   tags = merge(local.common_tags, { Name = local.storage_account_name, Purpose = "backup" })
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data ? { retained = true } : {}
+  to       = azurerm_storage_account.backups
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.storage_account_name}"
 }
 
 resource "azurerm_role_assignment" "blob_data_contributor" {
@@ -244,6 +272,16 @@ resource "azurerm_storage_container" "backups" {
   container_access_type = "private"
 
   depends_on = [azurerm_role_assignment.blob_data_contributor]
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data ? { retained = true } : {}
+  to       = azurerm_storage_container.backups
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.storage_account_name}/blobServices/default/containers/backups"
 }
 
 resource "azurerm_monitor_action_group" "email" {

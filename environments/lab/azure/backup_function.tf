@@ -49,6 +49,16 @@ resource "azurerm_storage_container" "backup_audit" {
   storage_account_id    = azurerm_storage_account.backups.id
   container_access_type = "private"
   depends_on            = [azurerm_role_assignment.blob_data_contributor]
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_optional_data && var.enable_backup_audit ? { retained = true } : {}
+  to       = azurerm_storage_container.backup_audit[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.storage_account_name}/blobServices/default/containers/backup-audit"
 }
 
 resource "azurerm_service_plan" "backup_audit" {

@@ -4,7 +4,7 @@ provider "aws" {
 }
 
 data "aws_subnet" "restore" {
-  for_each = var.enable_restore ? var.subnet_ids : []
+  for_each = var.enable_restore && !var.create_isolated_network ? var.subnet_ids : []
   id       = each.value
 }
 
@@ -13,30 +13,50 @@ data "aws_security_group" "probe" {
   id    = var.probe_security_group_id
 }
 
+data "aws_db_snapshot" "manual" {
+  count                  = var.enable_restore && var.snapshot_arn != "" ? 1 : 0
+  db_snapshot_identifier = try(split(":", var.snapshot_arn)[6], "")
+  snapshot_type          = "manual"
+}
+
 resource "aws_security_group" "restore" {
   count       = var.enable_restore ? 1 : 0
   name        = "andeslog-restore-${var.recovery_id}"
   description = "Isolated ERP PostgreSQL restore; no application access."
-  vpc_id      = var.vpc_id
+  vpc_id      = local.recovery_vpc_id
 
   lifecycle {
     precondition {
       condition = try(
-        split(":", var.backup_arn)[3] == var.aws_region &&
-        split(":", var.backup_arn)[4] == var.aws_account_id &&
-        var.vpc_id != "" && var.recovery_id != "" && length(var.subnet_ids) >= 2,
+        ((var.backup_arn != "" ? 1 : 0) + (var.snapshot_arn != "" ? 1 : 0)) == 1 &&
+        split(":", var.backup_arn != "" ? var.backup_arn : var.snapshot_arn)[3] == var.aws_region &&
+        split(":", var.backup_arn != "" ? var.backup_arn : var.snapshot_arn)[4] == var.aws_account_id &&
+        (var.snapshot_arn == "" || var.restore_time_utc == "") &&
+        (var.create_isolated_network ? (var.vpc_id == "" && length(var.subnet_ids) == 0) : (var.vpc_id != "" && length(var.subnet_ids) >= 2)) && var.recovery_id != "",
         false
       )
-      error_message = "La restauración requiere backup de esta cuenta y región, VPC, identificador y al menos dos subredes."
+      error_message = "Indica un backup o snapshot de esta cuenta y región, un identificador y una red aislada nueva o VPC con dos subredes existentes. Un snapshot no admite restore_time_utc."
     }
     precondition {
-      condition = alltrue([
-        for subnet in data.aws_subnet.restore : subnet.vpc_id == var.vpc_id && !subnet.map_public_ip_on_launch
-      ]) && length(distinct([for subnet in data.aws_subnet.restore : subnet.availability_zone_id])) >= 2
+      condition = var.snapshot_arn == "" || try(
+        data.aws_db_snapshot.manual[0].db_snapshot_arn == var.snapshot_arn &&
+        data.aws_db_snapshot.manual[0].status == "available" &&
+        data.aws_db_snapshot.manual[0].encrypted &&
+        data.aws_db_snapshot.manual[0].engine == "postgres" &&
+        data.aws_db_snapshot.manual[0].snapshot_type == "manual",
+        false
+      )
+      error_message = "El snapshot manual debe existir en la cuenta y región indicadas, estar disponible, cifrado y usar PostgreSQL."
+    }
+    precondition {
+      condition = var.create_isolated_network ? try(length(data.aws_availability_zones.restore[0].names) >= 2, false) : (
+        alltrue([for subnet in data.aws_subnet.restore : subnet.vpc_id == var.vpc_id && !subnet.map_public_ip_on_launch]) &&
+        length(distinct([for subnet in data.aws_subnet.restore : subnet.availability_zone_id])) >= 2
+      )
       error_message = "Las subredes deben pertenecer a la VPC, no asignar IP pública automática y estar en dos zonas."
     }
     precondition {
-      condition     = var.probe_security_group_id == "" || try(data.aws_security_group.probe[0].vpc_id == var.vpc_id, false)
+      condition     = var.probe_security_group_id == "" || try(data.aws_security_group.probe[0].vpc_id == local.recovery_vpc_id, false)
       error_message = "El SG del verificador debe pertenecer a la VPC de restauración."
     }
   }
@@ -56,7 +76,7 @@ resource "aws_db_subnet_group" "restore" {
   count       = var.enable_restore ? 1 : 0
   name        = "andeslog-restore-${var.recovery_id}"
   description = "Subnets for isolated AndesLog restore."
-  subnet_ids  = sort(tolist(var.subnet_ids))
+  subnet_ids  = sort(tolist(local.recovery_subnet_ids))
 }
 
 resource "aws_db_instance" "restore" {
@@ -74,12 +94,17 @@ resource "aws_db_instance" "restore" {
   auto_minor_version_upgrade = false
   copy_tags_to_snapshot      = true
   apply_immediately          = false
-  restore_to_point_in_time {
-    source_db_instance_automated_backups_arn = var.backup_arn
-    use_latest_restorable_time               = var.restore_time_utc == "" ? true : null
-    restore_time                             = var.restore_time_utc == "" ? null : var.restore_time_utc
+  snapshot_identifier        = var.snapshot_arn != "" ? var.snapshot_arn : null
+
+  dynamic "restore_to_point_in_time" {
+    for_each = var.backup_arn != "" ? [1] : []
+    content {
+      source_db_instance_automated_backups_arn = var.backup_arn
+      use_latest_restorable_time               = var.restore_time_utc == "" ? true : null
+      restore_time                             = var.restore_time_utc == "" ? null : var.restore_time_utc
+    }
   }
-  tags = { Project = "andeslog", Purpose = "isolated-pitr-restore" }
+  tags = { Project = "andeslog", Purpose = "isolated-erp-restore" }
 }
 
 output "restore_endpoint" {

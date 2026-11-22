@@ -56,6 +56,11 @@ output "erp_event_function_name" {
   value       = try(azurerm_function_app_flex_consumption.erp_ingest[0].name, "")
 }
 
+output "erp_ingest_restricted_role_enabled" {
+  description = "Preferencia del rol personalizado sin borrado para la identidad de ingesta ERP."
+  value       = var.erp_ingest_restricted_role_enabled
+}
+
 output "erp_event_ingest_url" {
   description = "Endpoint HTTPS de ingreso de eventos del ERP en Azure."
   value       = try("https://${azurerm_function_app_flex_consumption.erp_ingest[0].default_hostname}/api/erp/events", "")

@@ -8,8 +8,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$ExpectedAwsAccount = '406197219647',
-    [string]$ExpectedAzureSubscription = '75b45f81-0930-4278-8fd9-896cec6eebe1',
+    [string]$ExpectedAwsAccount = '740512966122',
+    [string]$ExpectedAzureSubscription = 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912',
     [string]$AwsInstanceProfile = 'LabInstanceProfile',
     [string]$AzureResourceGroup = 'andeslog-lab-rg'
 )

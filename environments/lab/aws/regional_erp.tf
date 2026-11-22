@@ -4,11 +4,14 @@
 locals {
   dr_erp_enabled = var.enable_aws_regional_dr && var.enable_dr_erp_compute
   dr_erp_zones   = local.dr_erp_enabled ? { a = 0, b = 1 } : {}
+  dr_ubuntu_ami_id = var.dr_ubuntu_ami_id != "" ? var.dr_ubuntu_ami_id : (
+    local.dr_erp_enabled ? one(data.aws_ami.dr_ubuntu[*].id) : ""
+  )
 }
 
 data "aws_ami" "dr_ubuntu" {
   provider    = aws.dr
-  count       = local.dr_erp_enabled ? 1 : 0
+  count       = local.dr_erp_enabled && var.dr_ubuntu_ami_id == "" ? 1 : 0
   most_recent = true
   owners      = ["099720109477"]
 
@@ -288,7 +291,7 @@ resource "aws_launch_template" "dr_erp" {
   provider               = aws.dr
   count                  = local.dr_erp_enabled ? 1 : 0
   name_prefix            = "${local.prefix}-dr-web-"
-  image_id               = data.aws_ami.dr_ubuntu[0].id
+  image_id               = local.dr_ubuntu_ami_id
   instance_type          = var.web_instance_type
   vpc_security_group_ids = [aws_security_group.dr_web[0].id]
 

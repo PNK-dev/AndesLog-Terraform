@@ -29,6 +29,16 @@ variable "backup_arn" {
   }
 }
 
+variable "snapshot_arn" {
+  description = "ARN completo de un snapshot manual RDS en esta cuenta y región; usar en lugar de backup_arn."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.snapshot_arn == "" || can(regex("^arn:aws:rds:[a-z0-9-]+:[0-9]{12}:snapshot:[a-zA-Z0-9-]+$", var.snapshot_arn))
+    error_message = "snapshot_arn debe ser el ARN completo de un snapshot RDS manual."
+  }
+}
+
 variable "vpc_id" {
   description = "VPC existente en la región de recuperación; se debe comprobar su aislamiento y rutas."
   type        = string

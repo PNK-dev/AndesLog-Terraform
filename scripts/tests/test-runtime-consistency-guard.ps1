@@ -60,6 +60,29 @@ try {
     $production['APP_ENV'] = 'production'
     Write-TestRuntime $production
     Expect-Rejection ($production | ConvertTo-Json -Compress)
+    $production['TRUST_CLOUDFRONT_PROTO'] = 'true'
+    Write-TestRuntime $production
+    Assert-AndeslogRuntimeConsistency $path ($production | ConvertTo-Json -Compress) 'production'
+    $wrongProxy = [ordered]@{}
+    foreach ($name in $production.Keys) { $wrongProxy[$name] = $production[$name] }
+    $wrongProxy['TRUST_CLOUDFRONT_PROTO'] = 'false'
+    $rejected = $false
+    try { Assert-AndeslogRuntimeConsistency $path ($wrongProxy | ConvertTo-Json -Compress) 'production' } catch { $rejected = $true }
+    if (-not $rejected) { throw 'El modo HTTPS debe exigir la configuración de proxy CloudFront.' }
+    $albProduction = [ordered]@{}
+    foreach ($name in $values.Keys) { $albProduction[$name] = $values[$name] }
+    $albProduction['APP_ENV'] = 'production'
+    $albProduction['TRUST_PROXY_PROTO'] = 'true'
+    Write-TestRuntime $albProduction
+    Assert-AndeslogRuntimeConsistency $path ($albProduction | ConvertTo-Json -Compress) 'production' 'alb'
+    $rejected = $false
+    try { Assert-AndeslogRuntimeConsistency $path ($albProduction | ConvertTo-Json -Compress) 'production' 'cloudfront' } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Un proxy ALB no debe confundirse con CloudFront.' }
+    $albProduction['TRUST_CLOUDFRONT_PROTO'] = 'true'
+    Write-TestRuntime $albProduction
+    $rejected = $false
+    try { Assert-AndeslogRuntimeConsistency $path ($albProduction | ConvertTo-Json -Compress) 'production' 'alb' } catch { $rejected = $true }
+    if (-not $rejected) { throw 'No se deben confiar simultáneamente ambos modos de proxy.' }
     $partial = [ordered]@{}
     $noIntegration = [ordered]@{}
     foreach ($name in $values.Keys) {

@@ -1,6 +1,9 @@
 mock_provider "aws" {
   alias           = "primary"
   override_during = plan
+  mock_data "aws_partition" {
+    defaults = { partition = "aws" }
+  }
 }
 
 mock_provider "aws" {
@@ -10,6 +13,18 @@ mock_provider "aws" {
 
 mock_provider "random" {
   override_during = plan
+}
+
+variables {
+  external_erp_certificate_domain = ""
+  external_erp_https_enabled      = false
+  enable_traffic_manager_probe    = false
+  enable_rds_backup_replication   = false
+  enable_tailscale_router         = false
+  enable_tailscale_files_test     = false
+  enable_tailscale_ha             = false
+  activate_tailscale_ha_routes    = false
+  tailscale_ha_lambda_role_arn    = ""
 }
 
 override_data {
@@ -28,6 +43,12 @@ override_data {
   target          = data.aws_caller_identity.current
   override_during = plan
   values          = { account_id = "123456789012" }
+}
+
+override_data {
+  target          = data.aws_partition.rds_backup_monitor[0]
+  override_during = plan
+  values          = { partition = "aws" }
 }
 
 override_data {
@@ -104,9 +125,37 @@ run "regional_backup_is_independent_of_regional_read_replica" {
       output.rds_backup_replication_enabled && length(aws_db_instance.dr_replica) == 0 &&
       aws_db_instance_automated_backups_replication.regional[0].source_db_instance_arn == "arn:aws:rds:us-east-1:123456789012:db:source" &&
       aws_db_instance_automated_backups_replication.regional[0].kms_key_id == "arn:aws:kms:us-west-2:123456789012:key/00000000-0000-0000-0000-000000000001" &&
-      aws_db_instance_automated_backups_replication.regional[0].retention_period == 14
+      aws_db_instance_automated_backups_replication.regional[0].retention_period == 14 &&
+      aws_cloudwatch_metric_alarm.rds_backup_recovery_age[0].threshold == 300 &&
+      aws_cloudwatch_metric_alarm.rds_backup_recovery_age[0].treat_missing_data == "breaching" &&
+      aws_cloudwatch_event_rule.rds_backup_monitor[0].state == "ENABLED"
     )
     error_message = "Los backups deben depender de RDS principal y KMS regional, no de la réplica de lectura."
+  }
+}
+
+run "regional_backup_monitor_can_be_paused_without_deleting_replication" {
+  command = plan
+  providers = {
+    aws    = aws.primary
+    aws.dr = aws.secondary
+    random = random
+  }
+  variables {
+    enable_rds_backup_replication = true
+    rds_backup_monitor_enabled    = false
+    tailscale_ha_lambda_role_arn  = "arn:aws:iam::123456789012:role/LabRole"
+    notification_email            = ""
+  }
+  assert {
+    condition = (
+      length(aws_db_instance_automated_backups_replication.regional) == 1 &&
+      length(aws_lambda_function.rds_backup_monitor) == 1 &&
+      aws_cloudwatch_event_rule.rds_backup_monitor[0].state == "DISABLED" &&
+      !aws_cloudwatch_metric_alarm.rds_backup_recovery_age[0].actions_enabled &&
+      length(aws_iam_role.rds_backup_monitor) == 0
+    )
+    error_message = "La pausa debe silenciar el monitor sin borrar los backups ni crear un rol académico."
   }
 }
 

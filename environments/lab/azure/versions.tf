@@ -3,7 +3,7 @@ terraform {
 
   cloud {
     workspaces {
-      name = "andeslog-lab-azure"
+      name = "andeslog-lab-azure-fdd833d2"
     }
   }
 

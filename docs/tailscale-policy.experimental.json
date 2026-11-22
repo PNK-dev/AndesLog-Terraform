@@ -1,0 +1,42 @@
+{
+  "tagOwners": {
+    "tag:andeslog-aws-router": ["autogroup:admin"]
+  },
+  "hosts": {
+    "erp-test-a": "10.10.11.37",
+    "erp-test-b": "10.10.12.37",
+    "files-test": "10.20.11.4"
+  },
+  "grants": [
+    {
+      "src": ["tag:andeslog-aws-router"],
+      "dst": ["10.20.11.4/32"],
+      "ip": ["tcp:445"]
+    },
+    {
+      "src": ["10.10.11.0/24", "10.10.12.0/24"],
+      "dst": ["10.20.11.4/32"],
+      "ip": ["tcp:445"]
+    }
+  ],
+  "tests": [
+    {
+      "src": "tag:andeslog-aws-router",
+      "proto": "tcp",
+      "accept": ["files-test:445"],
+      "deny": ["files-test:22", "files-test:443"]
+    },
+    {
+      "src": "erp-test-a",
+      "proto": "tcp",
+      "accept": ["files-test:445"],
+      "deny": ["files-test:22", "files-test:443"]
+    },
+    {
+      "src": "erp-test-b",
+      "proto": "tcp",
+      "accept": ["files-test:445"],
+      "deny": ["files-test:22", "files-test:443"]
+    }
+  ]
+}

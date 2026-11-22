@@ -52,12 +52,28 @@ ExpectBlocked { Assert-AndeslogEventArchiveReplication 'true' @{ enable_erp_even
 Assert-AndeslogIngressDrNotAutomated 'false' @{}
 ExpectBlocked { Assert-AndeslogIngressDrNotAutomated 'true' @{} }
 ExpectBlocked { Assert-AndeslogIngressDrNotAutomated 'false' @{ enable_erp_failover_ingest = $true } }
-Assert-AndeslogBackupReplicationNotAutomated 'false' '' @{}
-ExpectBlocked { Assert-AndeslogBackupReplicationNotAutomated 'true' '' @{} }
-ExpectBlocked { Assert-AndeslogBackupReplicationNotAutomated 'false' 'arn:backup' @{} }
-ExpectBlocked { Assert-AndeslogBackupReplicationNotAutomated 'false' '' @{ enable_rds_backup_replication = $true } }
+$replicaArn = 'arn:aws:rds:us-west-2:123456789012:auto-backup:ab-test123'
+$backupSettings = [pscustomobject]@{ enabled = $true; region = 'us-west-2'; retention_days = 7; kms_alias = 'alias/aws/rds' }
+$cloneOverlay = @{}
+Resolve-AndeslogBackupReplication 'true' $replicaArn $backupSettings $cloneOverlay $false
+if (-not $cloneOverlay.enable_rds_backup_replication -or $cloneOverlay.aws_dr_region -cne 'us-west-2' -or $cloneOverlay.rds_replica_backup_retention_days -ne 7) { throw 'El clon debe conservar la configuración regional desde el estado.' }
+$withMonitor = [pscustomobject]@{ enabled = $true; region = 'us-west-2'; retention_days = 7; kms_alias = 'alias/aws/rds'; monitor_enabled = $false; monitor_role_arn = 'arn:aws:iam::123456789012:role/LabRole' }
+$cloneWithMonitor = @{}
+Resolve-AndeslogBackupReplication 'true' $replicaArn $withMonitor $cloneWithMonitor $false
+if ($cloneWithMonitor.rds_backup_monitor_enabled -ne $false -or $cloneWithMonitor.tailscale_ha_lambda_role_arn -cne $withMonitor.monitor_role_arn) { throw 'El clon debe conservar la pausa y el rol del monitor.' }
+ExpectBlocked { Resolve-AndeslogBackupReplication 'true' $replicaArn $withMonitor @{ tailscale_ha_lambda_role_arn = 'arn:aws:iam::123456789012:role/other' } $false }
+$newOverlay = @{}
+Resolve-AndeslogBackupReplication 'false' '' $null $newOverlay $true
+if (-not $newOverlay.enable_rds_backup_replication) { throw 'No se solicitó la réplica nueva.' }
+ExpectBlocked { Resolve-AndeslogBackupReplication 'true' '' $backupSettings @{} $false }
+ExpectBlocked { Resolve-AndeslogBackupReplication 'true' $replicaArn $null @{} $false }
+ExpectBlocked { Resolve-AndeslogBackupReplication 'false' 'arn:backup' $null @{} $false }
+ExpectBlocked { Resolve-AndeslogBackupReplication 'false' '' $null @{ enable_rds_backup_replication = $true } $false }
+ExpectBlocked { Resolve-AndeslogBackupReplication 'true' $replicaArn $backupSettings @{ aws_dr_region = 'us-east-2' } $false }
 Assert-AndeslogNoManagedRegionalBackup "aws_db_instance.main`naws_vpc.main" 'Destroy'
 ExpectBlocked { Assert-AndeslogNoManagedRegionalBackup "aws_db_instance.main`naws_db_instance_automated_backups_replication.regional[0]" 'Destroy' }
+Assert-AndeslogNoManagedRegionalBackup "aws_db_instance.main`naws_db_instance_automated_backups_replication.regional[0]" 'Destroy' 'true' $replicaArn
+ExpectBlocked { Assert-AndeslogNoManagedRegionalBackup 'aws_db_instance.main' 'Destroy' 'true' $replicaArn }
 ExpectBlocked { Assert-AndeslogRegionalExperimentNotAutomated @{ enable_dr_runtime_secret_replication = $true } }
 ExpectBlocked { Assert-AndeslogRegionalExperimentNotAutomated @{ enable_dr_erp_compute = $true } }
 ExpectBlocked { Assert-AndeslogRegionalExperimentNotAutomated @{ enable_dr_probe_network = $true } }

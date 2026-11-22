@@ -28,7 +28,7 @@ if (-not $env:AWS_PROFILE) { $env:AWS_PROFILE = 'andeslog-academy' }
 
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $awsRoot = Join-Path $repo 'environments\lab\aws'
-$expectedAccount = '406197219647'
+$expectedAccount = '740512966122'
 $script:awsRegion = ''
 $metrics = @{ Samples = (New-Object 'System.Collections.Generic.List[double]'); Failures = 0 }
 $script:failoverWatch = $null
@@ -174,10 +174,11 @@ try {
     $account = (& aws sts get-caller-identity --query Account --output text --no-cli-pager 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $account -ne $expectedAccount) { throw "Cuenta AWS inesperada ('$account'); se requiere $expectedAccount." }
 
-    $alb = TfOutput 'alb_dns_name'
+    $erpUrl = TfOutput 'erp_public_url'
     $group = TfOutput 'web_auto_scaling_group_name'
     $targetGroup = TfOutput 'web_target_group_arn'
-    $url = "http://$alb/api/health/ready"
+    if ($erpUrl -notmatch '^https://[a-z0-9-]+\.cloudfront\.net$' -and $erpUrl -notmatch '^http://[a-z0-9.-]+\.elb\.amazonaws\.com$') { throw 'URL ERP inesperada.' }
+    $url = "$erpUrl/api/health/ready"
     $probeUrl = $url
     $beforeProbe = InvokeProbe $url
     if (-not $beforeProbe.Ok) { throw "La prueba previa de readiness falló (HTTP $($beforeProbe.StatusCode)); no se inyectó ningún fallo." }

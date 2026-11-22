@@ -201,6 +201,28 @@ variable "enable_erp_integration" {
   default     = false
 }
 
+variable "alb_ingress_cidr" {
+  description = "CIDR IPv4 que puede acceder al ALB; usa la IP pública /32 del operador para una demostración restringida. No cifra HTTP."
+  type        = string
+  default     = "0.0.0.0/0"
+
+  validation {
+    condition     = can(cidrnetmask(var.alb_ingress_cidr)) && try(cidrsubnet(var.alb_ingress_cidr, 0, 0) == var.alb_ingress_cidr, false)
+    error_message = "alb_ingress_cidr debe ser un CIDR IPv4 canónico, por ejemplo 203.0.113.8/32."
+  }
+}
+
+variable "enable_cloudfront" {
+  description = "Publicar el ERP con HTTPS mediante CloudFront y restringir el origen ALB."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.enable_cloudfront || (!var.enable_intercloud_vpn && var.alb_certificate_arn == "")
+    error_message = "CloudFront en laboratorio requiere VPN S2S administrada desactivada y no admite simultáneamente certificado en el ALB."
+  }
+}
+
 variable "alb_certificate_arn" {
   description = "ARN de un certificado ACM validado para un dominio propio. Si se configura, el ALB habilita HTTPS y redirige HTTP a HTTPS."
   type        = string
@@ -209,6 +231,43 @@ variable "alb_certificate_arn" {
   validation {
     condition     = var.alb_certificate_arn == "" || can(regex("^arn:[^:]+:acm:[^:]+:[0-9]{12}:certificate/[0-9a-fA-F-]+$", var.alb_certificate_arn))
     error_message = "alb_certificate_arn debe estar vacío o ser un ARN de certificado ACM."
+  }
+}
+
+variable "enable_managed_erp_tls" {
+  description = "Solicita un certificado ACM para el ERP y gestiona sus registros en una zona pública Route 53 existente."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.enable_managed_erp_tls || (!var.enable_cloudfront && !var.enable_intercloud_vpn && var.alb_certificate_arn == "" && var.erp_dns_name != "" && var.erp_route53_zone_id != "")
+    error_message = "HTTPS ACM administrado requiere dominio y zona Route 53; CloudFront, VPN S2S con acceso directo a la app y certificado externo deben estar desactivados."
+  }
+}
+
+variable "erp_dns_name" {
+  description = "Nombre DNS público del ERP, por ejemplo erp.ejemplo.com, sin punto final."
+  type        = string
+  default     = ""
+
+  validation {
+    condition = var.erp_dns_name == "" || (
+      length(var.erp_dns_name) <= 253 &&
+      can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.erp_dns_name)) &&
+      alltrue([for label in split(".", var.erp_dns_name) : length(label) <= 63])
+    )
+    error_message = "erp_dns_name debe ser un nombre DNS público en minúsculas, sin punto final ni comodines."
+  }
+}
+
+variable "erp_route53_zone_id" {
+  description = "ID de una zona pública Route 53 existente y delegada al dominio; la zona no se elimina con el laboratorio."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.erp_route53_zone_id == "" || can(regex("^Z[A-Z0-9]+$", var.erp_route53_zone_id))
+    error_message = "erp_route53_zone_id debe ser un ID de zona Route 53, por ejemplo Z123ABC."
   }
 }
 
@@ -278,6 +337,28 @@ variable "web_instance_type" {
   default     = "t3.micro"
 }
 
+variable "ubuntu_ami_id" {
+  description = "AMI Ubuntu 24.04 x86_64 en us-east-1; opcional para cuentas que no permiten ec2:DescribeImages."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.ubuntu_ami_id == "" || can(regex("^ami-[0-9a-f]{8,17}$", var.ubuntu_ami_id))
+    error_message = "ubuntu_ami_id debe ser un AMI ID válido o quedar vacío para usar la búsqueda de Canonical."
+  }
+}
+
+variable "dr_ubuntu_ami_id" {
+  description = "AMI Ubuntu 24.04 x86_64 en us-west-2; opcional para cuentas que no permiten ec2:DescribeImages."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.dr_ubuntu_ami_id == "" || can(regex("^ami-[0-9a-f]{8,17}$", var.dr_ubuntu_ami_id))
+    error_message = "dr_ubuntu_ami_id debe ser un AMI ID válido o quedar vacío para usar la búsqueda de Canonical."
+  }
+}
+
 variable "web_min_size" {
   description = "Capacidad mínima del ASG. lab.ps1 la aumenta a 2 después de preparar el secreto y la imagen."
   type        = number
@@ -333,7 +414,7 @@ variable "rds_instance_class" {
 variable "rds_engine_version" {
   description = "Versión menor de PostgreSQL ofrecida por RDS en la región."
   type        = string
-  default     = "16.9"
+  default     = "16.15"
 }
 
 variable "rds_deletion_protection" {
@@ -345,7 +426,21 @@ variable "rds_deletion_protection" {
 variable "rds_skip_final_snapshot" {
   description = "Omite snapshot final al destruir RDS. Solo activar en laboratorio si se acepta perder la base."
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "rds_restore_snapshot_identifier" {
+  description = "Snapshot manual cifrado de la cuenta y región actuales para crear una base nueva. No cambiar en una base existente: provocaría su reemplazo."
+  type        = string
+  default     = ""
+
+  validation {
+    condition = var.rds_restore_snapshot_identifier == "" || can(regex(
+      "^(arn:aws:rds:[a-z0-9-]+:[0-9]{12}:snapshot:)?[a-zA-Z][a-zA-Z0-9-]{0,254}$",
+      var.rds_restore_snapshot_identifier
+    ))
+    error_message = "El snapshot debe ser un identificador RDS válido o un ARN de snapshot manual."
+  }
 }
 
 variable "rds_final_snapshot_identifier" {

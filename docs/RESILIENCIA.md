@@ -1,8 +1,39 @@
 # Resiliencia de AndesLog
 
+## Actualización del 15/11/2026
+
+La ruta Tailscale hacia Azure Files tiene ahora dos routers AWS y tres Azure.
+Se probaron caídas individuales de routers y, con el ERP activo, la negociación
+SMB desde sus dos nodos después de una conmutación AWS; consulta
+[alcance y resultados](TAILSCALE_PRUEBA.md). El subdominio usa un perfil
+Traffic Manager persistente con un solo destino ERP habilitado. Ese perfil
+facilita cambiar el destino, pero todavía no proporciona recuperación regional
+automática del ERP.
+
+RDS mantiene Multi-AZ en la región principal y replica backups cifrados a
+`us-west-2`, con retención de siete días. A las 20:18 del 15/11, hora de Perú,
+el último punto recuperable regional observado tenía unos 13 minutos de
+antigüedad. Es una observación durante la puesta en marcha, no una medición de
+estado estable; el objetivo de RPO ≤5 minutos **no está demostrado**. Una
+Lambda consulta la fecha del último punto y publica una métrica en CloudWatch;
+la alarma `andeslog-lab-rds-regional-recovery-age` avisa si supera 300 segundos
+en dos de tres períodos o si faltan datos. La latencia de publicación y
+evaluación implica que la alarma no detecta el incumplimiento instantáneamente.
+El monitor se pausa deliberadamente junto a RDS en la pausa conservadora y no
+alerta mientras está pausado. Los backups requieren una restauración antes de
+usarse; no hay réplica de lectura ni aplicación secundaria operativa.
+
+Se restauró el backup regional en una VPC aislada de Oregon y se observó una
+instancia PostgreSQL `available`, cifrada, Multi-AZ y sin IP pública. El
+tiempo entre creación y primera observación disponible fue de aproximadamente
+13 minutos, con una interrupción de credenciales durante la espera. No se
+consultaron los datos de la copia ni se conectó el ERP a ella: esto no mide
+el RTO de negocio ni valida integridad o failover. La copia temporal se retira
+tras la prueba; el backup replicado y la base principal se conservan.
+
 ## Alcance
 
-Esta fase prioriza **alta disponibilidad Multi-AZ** y añade copia regional programada para Azure Files. En el último despliegue se probaron con fallos controlados el reemplazo de un nodo web y el failover de RDS; no se inyectó el failover interno del gateway Azure. Azure for Students permitió la réplica de Files en Mexico Central después de bloquear Brazil South. La aplicación y PostgreSQL aún no tienen recuperación regional. AWS Academy bloqueó la VPN Site-to-Site por política.
+Esta fase prioriza **alta disponibilidad Multi-AZ** y añade copias regionales para Azure Files y backups RDS. En el último despliegue se probaron con fallos controlados el reemplazo de un nodo web y el failover de RDS; no se inyectó el failover interno del gateway Azure. Azure for Students permitió la réplica de Files en Mexico Central después de bloquear Brazil South. La aplicación aún no tiene conmutación regional operativa y la restauración regional de PostgreSQL no demuestra por sí sola la recuperación del ERP. AWS Academy bloqueó la VPN Site-to-Site por política.
 
 **Pruebas del 2026-11-10:** el despliegue terminó con dos nodos sanos en zonas distintas y planes Terraform sin diferencias. Una prueba de negocio confirmó el envío de inventario AWS → Azure. Azure Files copió ocho archivos y los verificó en una segunda ejecución. En una caída web controlada, 300 sondas no fallaron y se observó el reemplazo en 335 segundos. AWS registró dos eventos de failover RDS y el ERP volvió a responder, pero la zona reportada no cambió durante la observación; el cambio de zona queda inconcluso, ya que AWS indica que ese dato puede actualizarse con retraso. Estas pruebas no acreditan recuperación regional ni los objetivos RTO/RPO. La baja conserva el share primario; confirma en ambos portales los recursos restantes.
 
@@ -56,13 +87,13 @@ El ERP incorpora una prueba de restauración local en `tests/test_outbox_postgre
 
 El dump manual `scripts/dump-rds.sh` ahora aplica `umask 077` antes de crear el archivo y rechaza una ruta ya existente o un enlace simbólico. El cambio se comprobó con análisis de sintaxis y pruebas de argumentos; no se ha ejecutado contra RDS. La comprobación de ruta y la creación no son atómicas, y un fallo de `pg_dump` puede dejar un archivo parcial: usa un directorio privado de confianza y valida el resultado mediante una restauración aislada antes de tratarlo como backup utilizable. El backup continúa siendo manual y no sustituye un plan de retención y restauración automatizado.
 
-Como preparación adicional, `enable_rds_backup_replication=false` modela la replicación de backups automáticos y logs del RDS principal a la región AWS secundaria con cifrado KMS y retención separada. **No requiere la réplica regional de lectura ni la migración opcional de su contraseña maestra**, pero sí permisos, claves y una combinación de regiones compatible. El código y las condiciones de región/retención pasaron pruebas Terraform simuladas; no se han creado copias ni restaurado una base desde ellas. La copia es asíncrona, no demuestra RPO de cinco minutos y no sustituye un backup aislado frente a errores o compromisos de la misma cuenta. La retención local RDS queda limitada a 1–35 días; `rds_backup_retention_days=null` conserva el valor previo de `backup_retention_days`, y si la retención S3 supera 35 se debe definir explícitamente un valor RDS válido. Esto evita reducir silenciosamente una retención ya configurada. Ver [backups automáticos entre regiones](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReplicateBackups.html) y [retención RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_WorkingWithAutomatedBackups.BackupRetention.html).
+`enable_rds_backup_replication` configura la replicación de backups automáticos y logs del RDS principal a la región AWS secundaria con cifrado KMS y retención separada; `iniciar.ps1` la solicita. **No requiere la réplica regional de lectura ni la migración opcional de su contraseña maestra**, pero sí permisos, claves y una combinación de regiones compatible. La copia a Oregon está activa y se creó una instancia aislada a partir de ella. La copia es asíncrona, no demuestra RPO de cinco minutos y no sustituye un backup aislado frente a errores o compromisos de la misma cuenta. La retención local RDS queda limitada a 1–35 días; `rds_backup_retention_days=null` conserva el valor previo de `backup_retention_days`, y si la retención S3 supera 35 se debe definir explícitamente un valor RDS válido. Ver [backups automáticos entre regiones](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReplicateBackups.html) y [retención RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_WorkingWithAutomatedBackups.BackupRetention.html).
 
-El root independiente [aws-restore](../environments/recovery/aws-restore/README.md) prepara una restauración puntual desde el ARN de una copia replicada, sin leer el estado Terraform de la región primaria. Solicita una cuenta y activación explícitas, usa dos subredes en AZ distintas, configura una base privada Multi-AZ y no permite acceso de red salvo desde un verificador expresamente indicado. Se exige protección de borrado por defecto. Las reglas y condiciones pasaron pruebas con proveedor simulado; **no existe aún una restauración real ni una comprobación de datos, RTO o RPO**. Las subredes y el verificador se deben revisar por sus rutas y permisos, no solo por sus atributos Terraform. El estado de recuperación, la base y el snapshot final pueden generar cargos o conservar datos; hay que planear su baja y no ejecutar cambios sin revisar el plan. La opción sigue siendo experimental e independiente del flujo `lab.ps1`.
+El root independiente [aws-restore](../environments/recovery/aws-restore/README.md) prepara una restauración puntual desde el ARN de una copia replicada, sin leer el estado Terraform de la región primaria. Solicita una cuenta y activación explícitas, usa dos subredes en AZ distintas, configura una base privada Multi-AZ y no permite acceso de red salvo desde un verificador expresamente indicado. Se exige protección de borrado por defecto. Una prueba real creó una base desde la copia regional y la observó `available`; **faltan la comprobación de datos y la medición del RTO/RPO de negocio**. Las subredes y el verificador se deben revisar por sus rutas y permisos, no solo por sus atributos Terraform. El estado de recuperación, la base y el snapshot final pueden generar cargos o conservar datos; hay que planear su baja y no ejecutar cambios sin revisar el plan. La recuperación sigue siendo manual e independiente del flujo `lab.ps1`.
 
 Como apoyo, `scripts/verify_erp_restore.py` compara hashes y conteos de columnas seleccionadas del ERP y la revisión de migraciones frente a una referencia capturada en una transacción de solo lectura. Una prueba con PostgreSQL local, migraciones reales y `pg_restore` obtuvo coincidencia y luego detectó una modificación de inventario; también comprobó que la transacción no admite escritura. La referencia no contiene registros completos, pero sus metadatos y hashes deben protegerse. No cubre credenciales, todos los objetos o datos externos; tampoco demuestra autenticidad del backup, el instante de recuperación ni RPO. Una diferencia puede deberse a escrituras legítimas entre la referencia y el punto restaurado. Se deben coordinar los instantes, proteger la referencia y ejecutar una restauración real antes de usarla como evidencia de continuidad. Ver [aislamiento Repeatable Read](https://www.postgresql.org/docs/current/transaction-iso.html) y [pruebas periódicas de recuperación](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/rel_backing_up_data_periodic_recovery_testing_data.html).
 
-**No activar aún esta opción.** Detener la replicación deja backups retenidos hasta su vencimiento y pueden seguir generando cargos. En el código del proveedor AWS 6.68.0, el borrado del recurso de replicación llama a la operación de detener y deja de gestionar una copia que pasa a estado retenido; no demuestra que esa copia se haya eliminado. Por eso `lab.ps1` bloquea `Deploy` y `Destroy` si detecta el recurso experimental en estado, y bloquea `Deploy` si está habilitado en el overlay. Esta protección no detecta necesariamente copias huérfanas fuera del estado ni valores de variables aportados por otras fuentes; Terraform directo puede evitarla. Antes de habilitarla faltan inventario preciso por cuenta/región/identificador, procedimiento de baja de copias retenidas, salvaguardas ante borrado, verificación de costos, pruebas reales de creación y restauración, y una ruta operativa de recuperación. No se debe borrar ningún backup existente sin verificar primero su identidad y política de retención. Fuentes: [detener la replicación](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/AutomatedBackups.StopReplicating.html) y [código del proveedor](https://github.com/hashicorp/terraform-provider-aws/blob/v6.68.0/internal/service/rds/instance_automated_backups_replication.go).
+Detener la replicación deja backups retenidos hasta su vencimiento y pueden seguir generando cargos. El proveedor AWS detiene la replicación y deja de gestionar la copia retenida; esto no demuestra que se haya eliminado. `lab.ps1` preserva la configuración al leerla del estado y se detiene si detecta información contradictoria. La baja conserva las copias retenidas; hay que inventariarlas en la región destino y no borrar ninguna sin verificar su identidad y política de retención. Fuentes: [detener la replicación](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/AutomatedBackups.StopReplicating.html) y [código del proveedor](https://github.com/hashicorp/terraform-provider-aws/blob/v6.68.0/internal/service/rds/instance_automated_backups_replication.go).
 
 Se preparó `scripts/rds_regional_backup_audit.py` para identificar **una copia regional concreta** mediante cuenta, ARN completo de backup, ARN de la base de origen e identificador inmutable `DbiResourceId`. Por defecto solo consulta STS y RDS; no detiene replicación ni borra. Rechaza cuentas, regiones u orígenes que no coincidan y respuestas ambiguas o incompletas. Un ejemplo futuro de consulta, con identificadores ficticios que deben sustituirse por valores verificados, es:
 
@@ -175,7 +206,10 @@ El módulo local `scripts/erp_failback_replay.py` prepara una reparación por lo
 
 El ejecutor no hace fencing, no demuestra que la base elegida incluya todas las transacciones confirmadas durante el desastre, no protege ante cambios posteriores ni guarda un journal duradero; su salida `0` solo acredita los eventos examinados en ese instante, no el retorno completo del tráfico. Un error puede dejar eventos copiados parcialmente. Las pruebas son locales con Function, PostgreSQL y Blob emulados; se debe diseñar el control de escritores, la reconciliación de eventos perdidos, paginación segura, permisos, auditoría y una prueba real antes de considerar el procedimiento listo. Consultar [idempotencia en Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-idempotent).
 
-## Auditoría de puntos únicos de falla
+## Auditoría histórica de puntos únicos de falla
+
+La tabla siguiente refleja el corte anterior a las mejoras del 15/11/2026;
+para el estado y las pruebas posteriores consulta la actualización inicial.
 
 | Dominio | Patrón tomado de Tangamandapio | AndesLog observado ahora | Resultado frente al objetivo |
 | --- | --- | --- | --- |
@@ -223,7 +257,7 @@ El output AWS mantiene `vpn_connection_ids` vacío. AWS Academy deniega `ec2:Cre
 | ERP→Azure | Evento UUID `d3f3db70-5985-4505-9814-40281721bee6` creado en PostgreSQL, entregado por el worker con HMAC y marcado `delivered` tras almacenarse con idempotencia en Blob. |
 | Recuperación de integración | Se detuvo temporalmente la Function: el evento sintético `a876cb1d-585f-4b69-9696-fc316a0350d0` permaneció `pending`; al reiniciarla pasó a `delivered`. ERP readiness y PostgreSQL permanecieron saludables. |
 
-Las pruebas demuestran reemplazo de nodo, failover Multi-AZ de RDS, recuperación del flujo ERP→Azure después de una interrupción de la Function y la réplica de Azure Files; se observaron disparos automáticos a intervalos de 15 minutos. No demuestran conexión de red privada intercloud, montaje SMB desde cliente VPN ni failover de Files. Faltan prueba de zona de la Function, restauración de backup y recuperación regional del ERP/base. No se deben saltar las restricciones AWS Academy. ALB, dos NAT Gateway, RDS, VPN Gateway, DNS Private Resolver, Private Endpoints y Flex always-ready generan cargos mientras sigan activos.
+Las pruebas de ese corte histórico mostraron reemplazo de nodo, eventos de failover de RDS, recuperación del flujo ERP→Azure y réplica de Azure Files; se observaron disparos a intervalos de 15 minutos. La actualización inicial describe las comprobaciones posteriores de conectividad privada y restauración. No se deben saltar las restricciones AWS Academy. ALB, dos NAT Gateway, RDS, VPN Gateway, DNS Private Resolver, Private Endpoints y Flex always-ready generan cargos mientras sigan activos.
 
 ## Pruebas de aceptación después del despliegue
 

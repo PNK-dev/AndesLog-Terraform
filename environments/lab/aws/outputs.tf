@@ -8,9 +8,41 @@ output "vpc_id" {
   value       = aws_vpc.main.id
 }
 
+output "database_private_subnet_ids" {
+  description = "Subredes privadas de base en dos AZ; revisar sus rutas antes de una restauración aislada."
+  value       = [aws_subnet.this["data-a"].id, aws_subnet.this["data-b"].id]
+}
+
 output "alb_dns_name" {
   description = "DNS público del Application Load Balancer."
   value       = aws_lb.web.dns_name
+}
+
+output "erp_public_url" {
+  description = "Dirección pública del ERP según el modo de entrada administrado."
+  value       = var.enable_cloudfront ? "https://${aws_cloudfront_distribution.erp[0].domain_name}" : (var.enable_managed_erp_tls ? "https://${var.erp_dns_name}" : (var.external_erp_https_enabled ? "https://${var.external_erp_certificate_domain}" : "http://${aws_lb.web.dns_name}"))
+}
+
+output "erp_managed_tls_enabled" {
+  description = "Indica si el certificado ACM y el DNS del ERP son administrados por Terraform."
+  value       = var.enable_managed_erp_tls
+}
+
+output "erp_managed_tls_hostname" {
+  value = var.enable_managed_erp_tls ? var.erp_dns_name : ""
+}
+
+output "erp_managed_tls_zone_id" {
+  value = var.enable_managed_erp_tls ? var.erp_route53_zone_id : ""
+}
+
+output "cloudfront_enabled" {
+  value = var.enable_cloudfront
+}
+
+output "web_alb_ingress_cidr" {
+  description = "CIDR IPv4 autorizado al ALB; el script lo conserva al operar desde otro clon."
+  value       = var.alb_ingress_cidr
 }
 
 output "web_target_group_arn" {
@@ -66,6 +98,11 @@ output "db_port" {
 output "db_master_secret_arn" {
   description = "ARN del secreto maestro de RDS o del secreto externo; el valor del secreto no se expone."
   value       = length(aws_db_instance.main.master_user_secret) > 0 ? aws_db_instance.main.master_user_secret[0].secret_arn : var.rds_external_master_secret_arn
+}
+
+output "db_restore_snapshot_identifier" {
+  description = "Snapshot elegido para la creación de la base; no demuestra que sus datos hayan sido verificados."
+  value       = var.rds_restore_snapshot_identifier
 }
 
 output "rds_external_rotation_lambda_arn" {

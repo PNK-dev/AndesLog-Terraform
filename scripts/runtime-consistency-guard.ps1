@@ -21,7 +21,7 @@ function Protect-AndeslogRuntimeSecret([string]$Path) {
     } catch { throw "No se pudo proteger el archivo local del ERP ($phase, $($_.Exception.GetType().Name)); se detiene el proceso." }
 }
 
-function Assert-AndeslogRuntimeConsistency([string]$Path, [string]$RemoteJson) {
+function Assert-AndeslogRuntimeConsistency([string]$Path, [string]$RemoteJson, [string]$ExpectedAppEnv = 'development', [string]$ExpectedProxyMode = 'cloudfront') {
     # Never include file content, JSON or parsing exceptions in errors.
     $errorMessage = 'El secreto local ERP no coincide con el secreto activo de AWS o está incompleto. Se detiene Deploy antes de modificar recursos; recupera y verifica el secreto correcto mediante un procedimiento seguro.'
     try {
@@ -43,9 +43,19 @@ function Assert-AndeslogRuntimeConsistency([string]$Path, [string]$RemoteJson) {
                 throw 'invalid'
             }
         }
-        # This lab deploy currently forces development (HTTP). Never silently
-        # downgrade an existing production runtime's cookie security.
-        if ($local['APP_ENV'] -cne 'development') { throw 'invalid' }
+        # Never silently downgrade or mismatch the running security mode.
+        if ($ExpectedAppEnv -notin @('development', 'production') -or $local['APP_ENV'] -cne $ExpectedAppEnv) { throw 'invalid' }
+        if ($ExpectedAppEnv -eq 'production') {
+            if ($ExpectedProxyMode -notin @('cloudfront', 'alb')) { throw 'invalid' }
+            $proxyName = if ($ExpectedProxyMode -eq 'alb') { 'TRUST_PROXY_PROTO' } else { 'TRUST_CLOUDFRONT_PROTO' }
+            $otherName = if ($ExpectedProxyMode -eq 'alb') { 'TRUST_CLOUDFRONT_PROTO' } else { 'TRUST_PROXY_PROTO' }
+            $proxy = $remote.PSObject.Properties[$proxyName]
+            $other = $remote.PSObject.Properties[$otherName]
+            if (-not $local.ContainsKey($proxyName) -or $local[$proxyName] -cne 'true' -or
+                $null -eq $proxy -or $proxy.Value -cne 'true') { throw 'invalid' }
+            if (($local.ContainsKey($otherName) -and $local[$otherName] -ceq 'true') -or
+                ($null -ne $other -and $other.Value -ceq 'true')) { throw 'invalid' }
+        }
         # PrepareSecrets must be able to recover the existing DB password. If
         # this check is skipped, an unparseable URL silently generates a new one.
         if ($local['DATABASE_URL'] -cnotmatch '^postgresql\+psycopg://andeslog_app:([^@]+)@') { throw 'invalid' }
@@ -79,7 +89,7 @@ function Get-AndeslogRuntimeSecretString([string]$SecretArn) {
     } catch { throw 'No se pudo verificar el secreto activo de AWS; se detiene Deploy antes de modificar recursos.' }
 }
 
-function Restore-AndeslogRuntimeSecret([string]$Path, [string]$RemoteJson) {
+function Restore-AndeslogRuntimeSecret([string]$Path, [string]$RemoteJson, [string]$ExpectedAppEnv = 'development', [string]$ExpectedProxyMode = 'cloudfront') {
     # CreateNew refuses to overwrite an existing local file. Create a protected
     # NTFS ACL before writing any secret bytes, and never echo values/errors.
     $stream = $null
@@ -88,7 +98,7 @@ function Restore-AndeslogRuntimeSecret([string]$Path, [string]$RemoteJson) {
         $remote = $RemoteJson | ConvertFrom-Json -ErrorAction Stop
         if ($null -eq $remote -or $remote -is [array] -or $remote -is [string]) { throw 'invalid' }
         $required = @('APP_ENV', 'SECRET_KEY', 'DATABASE_URL', 'BOOTSTRAP_ADMIN_USERNAME', 'BOOTSTRAP_ADMIN_PASSWORD')
-        $optional = @('ERP_AZURE_INGEST_URL', 'ERP_AZURE_INGEST_HMAC_SECRET', 'OUTBOX_POLL_SECONDS')
+        $optional = @('ERP_AZURE_INGEST_URL', 'ERP_AZURE_INGEST_HMAC_SECRET', 'OUTBOX_POLL_SECONDS', 'TRUST_CLOUDFRONT_PROTO', 'TRUST_PROXY_PROTO')
         $lines = @()
         foreach ($name in ($required + $optional)) {
             $property = $remote.PSObject.Properties[$name]
@@ -117,7 +127,7 @@ function Restore-AndeslogRuntimeSecret([string]$Path, [string]$RemoteJson) {
         $stream.Flush()
         $stream.Dispose()
         $stream = $null
-        Assert-AndeslogRuntimeConsistency $Path $RemoteJson
+        Assert-AndeslogRuntimeConsistency $Path $RemoteJson $ExpectedAppEnv $ExpectedProxyMode
     } catch {
         if ($stream) { $stream.Dispose() }
         if ($created) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }

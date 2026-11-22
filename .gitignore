@@ -45,3 +45,13 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .vscode/
+# Local Edge profile accidentally used while rendering diagrams
+/_diagram_icons/
+# Stray local Terraform plan artifact (literal variable name)
+/environments/lab/azure/$planPath
+# Generated report copies may contain personal evidence; source and diagrams remain tracked
+/entrega_andeslog/*.docx
+/entrega_andeslog/diagramas_informe_2026-11-22/*.qa.png
+/entrega_andeslog/diagramas_informe_2026-11-22/*.review.png
+/entrega_andeslog/diagramas_informe_2026-11-22/contact_sheet.png
+/entrega_andeslog/diagramas_informe_2026-11-22/figure02.qa.png

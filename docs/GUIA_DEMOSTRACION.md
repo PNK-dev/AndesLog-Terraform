@@ -1,10 +1,10 @@
 # AndesLog: guía rápida para la asesoría
 
-Esta guía corresponde a la cuenta AWS Academy y la suscripción Azure de AndesLog configuradas en `scripts/lab.ps1`. Los repositorios Terraform y ERP deben estar actualizados a versiones compatibles y clonados como carpetas hermanas. **No inicies dos despliegues a la vez sobre los mismos workspaces HCP.**
+Esta guía está preparada para las nuevas cuentas de AndesLog: AWS `740512966122` y Azure `fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912`. Los repositorios Terraform y ERP deben estar actualizados a versiones compatibles y clonados como carpetas hermanas. **No inicies dos despliegues a la vez sobre los mismos workspaces HCP.**
 
 ## Antes de empezar
 
-En Windows instala Terraform 1.11 o posterior, AWS CLI v2, Azure CLI, Docker Desktop y OpenSSH. Inicia Docker Desktop. Necesitas acceso a la organización HCP Terraform `AndesLog`, a la cuenta AWS Academy `406197219647` y a la suscripción Azure for Students configurada. Los workspaces HCP deben usar ejecución **Local** y estado remoto. El laboratorio crea recursos facturables; comprueba el crédito disponible y no lo dejes activo sin supervisión.
+En Windows instala Terraform 1.11 o posterior, AWS CLI v2, Azure CLI, Docker Desktop y OpenSSH. Inicia Docker Desktop. Necesitas acceso a la organización HCP Terraform `AndesLog`, a la cuenta AWS `740512966122` y a la suscripción Azure `fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912`. En HCP Terraform crea los workspaces `andeslog-lab-aws-740512966122`, `andeslog-lab-azure-fdd833d2` y `andeslog-edge-azure-fdd833d2`; configura **Local execution** y estado remoto. Si utilizas recuperación RDS, crea además `andeslog-recovery-aws-740512966122`. No reutilices los workspaces anteriores porque contienen el estado de otras cuentas. El laboratorio crea recursos facturables; comprueba el crédito disponible y no lo dejes activo sin supervisión.
 
 Desde PowerShell, en el directorio del repositorio Terraform:
 
@@ -18,27 +18,34 @@ ssh -V
 $env:TF_CLOUD_ORGANIZATION = 'AndesLog'
 terraform login
 
-# Configura el perfil con las tres credenciales temporales de AWS Academy.
-# Sustitúyelas cuando caduquen; no las compartas ni las guardes en Git.
-$env:AWS_PROFILE = 'andeslog-academy'
+# Inicia sesión/configura un perfil AWS que apunte a 740512966122.
+# Reemplaza por el nombre mostrado por aws configure list-profiles.
+aws configure list-profiles
+$env:AWS_PROFILE = 'NOMBRE_DEL_PERFIL'
 aws sts get-caller-identity
 
 az login
-az account set --subscription '75b45f81-0930-4278-8fd9-896cec6eebe1'
+az account set --subscription 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912'
 az account show --query '{id:id,estado:state}' -o table
 
 # Sustituye el correo por el que recibirá las alarmas.
 $env:TF_VAR_notification_email = 'tu-correo@example.com'
 ```
 
-Para crear la clave SSH si aún no existe, ejecuta `ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\id_ed25519"`. Guarda la clave privada en el equipo y no la subas a Git. La sesión de AWS Academy debe estar activa, con `aws_access_key_id`, `aws_secret_access_key` y `aws_session_token` actualizados en el perfil local. Consulta [configuración de credenciales AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html).
+Para crear la clave SSH si aún no existe, ejecuta `ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\id_ed25519"`. Guarda la clave privada en el equipo y no la subas a Git. El perfil AWS CLI debe estar autenticado en la cuenta `740512966122`; consulta [configuración de credenciales AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-files.html). No compartas claves, tokens ni archivos de credenciales.
 
 ## Levantar y comprobar
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\lab.ps1 -Action Deploy -EnableRemoteAccess -SkipIntercloudVpn -DisableInstanceRefresh
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\iniciar.ps1 -ExternalDns -ErpDnsName "andeslog-erp.wimiline.com"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\lab.ps1 -Action Status
 ```
+
+`-ErpExposure operator` restringe el ALB a la IPv4 del equipo en los modos HTTP y HTTPS directo. Esa opción no controla la IP del usuario detrás de CloudFront; el script rechaza la combinación. En AndesLog se usa HTTPS con ACM y el subdominio externo `andeslog-erp.wimiline.com`, cuyo CNAME apunta al perfil persistente de Azure Traffic Manager. El perfil actual tiene un solo destino ERP activo; no demuestra recuperación automática de región. Consulta el README y [DNS persistente](DNS_PERSISTENTE.md).
+
+Esta versión configura NSG sobre los Private Endpoints de Files y Blob de eventos. En Azure Portal busca `andeslog-lab-files-primary-nsg`, `andeslog-lab-files-dr-nsg` y `andeslog-lab-erp-events-nsg`, y muestra las asociaciones y reglas de entrada. La NIC de un Private Endpoint no muestra reglas efectivas en el portal: demuestra la ruta con DNS/puerto, el montaje SMB y la ejecución de la Function. Microsoft documenta esa limitación en [Private Endpoint](https://learn.microsoft.com/en-us/azure/private-link/private-endpoint-overview/). La negociación SMB desde ambos nodos AWS y la conmutación de routers se probaron el 15/11/2026; consulta [el alcance exacto](TAILSCALE_PRUEBA.md) y vuelve a probar al reanudar el entorno.
+
+El rol personalizado de la identidad de ingesta ERP omite borrado de blobs y se probó con eventos sintéticos en Azure el 15/11/2026. Es el valor por defecto en entornos nuevos; `Deploy` conserva una elección previa y `-ErpBlobRole restricted` la cambia explícitamente. Requiere permisos para definir y asignar roles. El modo integrado (`-ErpBlobRole builtin`) permite borrar; ambos siguen permitiendo escritura y la evaluación final depende también de asignaciones heredadas. Muestra la asignación concreta en Azure → identidad administrada de ingesta → asignaciones de roles y comprueba el flujo de eventos.
 
 Para preparar también el gateway VPN de recuperación en México durante el despliegue, añade `-EnableFilesDrGateway` al comando `Deploy`. Este componente genera cargos mientras exista y el script guarda un segundo perfil en `.lab-runtime\vpn\andeslog-azure-files-dr-vpn-client.zip`. En un clon nuevo que gestione un gateway regional ya existente, incluye el mismo parámetro para conservarlo. La opción configura capacidad de acceso adicional, pero **no activa un failover automático ni demuestra que la copia de archivos sea recuperable**; necesita validarse en la suscripción y con clientes Windows antes de usarla en producción.
 
@@ -50,7 +57,7 @@ El WAF está **desactivado por defecto y aún no ha sido desplegado ni validado 
 2. Determina un límite apropiado de solicitudes por IP cada cinco minutos a partir de tráfico real y añade `-WafPhase count -WafRateLimit <limite> -WafLogsVerified`. Revisa en AWS WAF las coincidencias y los falsos positivos: las reglas solo cuentan, no bloquean.
 3. Después de esa revisión, usa `-WafPhase enforce -WafRateLimit <limite> -WafLogsVerified -WafRulesReviewed`. Esta fase puede bloquear usuarios legítimos y debe supervisarse.
 
-En el mismo equipo, el script guarda estos ajustes locales para las ejecuciones posteriores. En un clon nuevo, indica la fase y el mismo límite, junto con las confirmaciones que correspondan; el script se detiene si detecta que faltan. La protección de fase no aplica si se ejecuta Terraform directamente sin el script. WAF no añade HTTPS: el laboratorio continúa usando HTTP hasta disponer de dominio y certificado.
+En el mismo equipo, el script guarda estos ajustes locales para las ejecuciones posteriores. En un clon nuevo, indica la fase y el mismo límite, junto con las confirmaciones que correspondan; el script se detiene si detecta que faltan. La protección de fase no aplica si se ejecuta Terraform directamente sin el script. WAF no añade HTTPS: la opción CloudFront es independiente y solo cifra el tramo entre el navegador y CloudFront.
 
 Espera a que termine la última fase y utiliza la URL del ERP que muestra el script. La contraseña inicial está en el archivo local `environments\lab\aws\andeslog.runtime.secret`; no lo compartas ni lo subas al repositorio. El primer despliegue puede tardar bastante por RDS y Azure VPN Gateway. Si una fase falla, se detiene y los recursos creados pueden seguir generando cargos: revisa el mensaje antes de reintentar o ejecuta la baja.
 
@@ -75,12 +82,12 @@ Esta prueba crea un almacén, un producto y una entrada de inventario sintético
 Para medir también consultas de negocio con sesiones autenticadas, usa Python 3.10 o posterior y sustituye la dirección por la que realmente corresponde al ERP:
 
 ```powershell
-python .\scripts\load-test-business.py --url http://DNS-DEL-ALB --secret-file .\environments\lab\aws\andeslog.runtime.secret --users 3 --requests-per-user 12 --allow-http
+python .\scripts\load-test-business.py --url https://andeslog-erp.wimiline.com --secret-file .\environments\lab\aws\andeslog.runtime.secret --users 3 --requests-per-user 12
 ```
 
-El comando inicia hasta 10 sesiones de la misma cuenta y consulta dashboard, almacenes, inventario, pedidos, transporte y resumen. Se detiene ante fallos o latencias mayores del límite; no crea datos de negocio ni imprime contraseñas. El POST de autenticación envía credenciales: `--allow-http` acepta expresamente el riesgo del laboratorio y no debe usarse con datos reales. La alternativa segura requiere HTTPS con dominio y certificado. El ensayo se probó localmente con el ERP actual y SQLite: 36 consultas correctas con tres sesiones; no se ha probado en el ALB de esta versión y no certifica la capacidad para 100 o más usuarios.
+El comando inicia hasta 10 sesiones de la misma cuenta y consulta dashboard, almacenes, inventario, pedidos, transporte y resumen. Se detiene ante fallos o latencias mayores del límite; no crea datos de negocio ni imprime contraseñas. El POST de autenticación envía credenciales; usa HTTPS con certificado válido. El ensayo se probó localmente con SQLite; no certifica la capacidad para 100 o más usuarios.
 
-Terraform también configura alarmas de calidad del ALB: más de **5 % de respuestas HTTP observadas 5xx** y **p95 del tiempo del target superior a 2 segundos**, cada una en dos de tres periodos de un minuto. Usan el SNS existente si se define `TF_VAR_notification_email` y el destinatario confirma la suscripción. La primera cuenta las respuestas 2xx–5xx de targets y 3xx–5xx del ALB, no conexiones rechazadas ni otras respuestas; la segunda mide hasta las cabeceras del target, no la latencia completa del navegador. No hay alarma útil de latencia sin tráfico; p95 con pocas solicitudes es inestable. Su configuración pasó pruebas Terraform simuladas, pero todavía no se han desplegado ni comprobado sus correos. Ver [métricas del ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-metrics.html).
+Terraform también configura alarmas de calidad del ALB: más de **5 % de respuestas HTTP observadas 5xx** y **p95 del tiempo del target superior a 2 segundos**, cada una en dos de tres periodos de un minuto. Usan el SNS existente si se define `TF_VAR_notification_email` y el destinatario confirma la suscripción. La primera cuenta las respuestas 2xx–5xx de targets y 3xx–5xx del ALB, no conexiones rechazadas ni otras respuestas; la segunda mide hasta las cabeceras del target, no la latencia completa del navegador. No hay alarma útil de latencia sin tráfico; p95 con pocas solicitudes es inestable. Las dos alarmas existen en el laboratorio; se confirmó la recepción de una prueba SNS de otra alarma, no la activación real de estos dos umbrales. Ver [métricas del ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-metrics.html).
 
 Para una prueba de recuperación de un nodo web en una ventana de práctica:
 
@@ -111,13 +118,13 @@ aws rds describe-db-instances --region us-east-1 --query "DBInstances[?starts_wi
 az resource list --resource-group andeslog-lab-rg --query '[].{nombre:name,tipo:type}' -o table
 ```
 
-Estas consultas no son un inventario completo de todos los servicios ni de copias de seguridad o recursos sin etiquetas. Revisa también Cost Explorer/Billing en AWS y Cost Management en Azure. La cuenta y el share conservados pueden tener cargos aunque todo lo demás esté eliminado.
+Estas consultas no son un inventario completo de todos los servicios ni de copias de seguridad o recursos sin etiquetas. Revisa también Cost Explorer/Billing en AWS y Cost Management en Azure. Azure Files, Traffic Manager y backups regionales retenidos pueden generar cargos después de la baja.
 
 ## Qué demostrar y qué reconocer como pendiente
 
-- **AWS:** ALB, ASG con dos nodos, dos zonas, RDS Multi-AZ y CloudWatch. La entrada del laboratorio es HTTP, no apta para credenciales de producción.
+- **AWS:** ALB HTTPS/ACM, ASG con dos nodos, dos zonas, RDS Multi-AZ y CloudWatch. El tramo desde el ALB a los nodos usa HTTP dentro de la VPC.
 - **Azure:** VPN P2S, Private Endpoint de Files, share corporativo, Function de eventos y Blob. El ERP envía eventos de negocio a Azure mediante HTTPS/HMAC y outbox.
-- **Conectividad entre nubes:** `-SkipIntercloudVpn` omite el túnel privado porque AWS Academy denegó `CreateCustomerGateway`. No presentar la integración HTTPS como una VPN entre nubes.
+- **Conectividad entre nubes:** AWS Academy denegó la VPN administrada. Tailscale permite SMB limitado desde AWS al endpoint privado de Azure Files; la integración HTTPS/HMAC es un flujo diferente y no viaja por el túnel.
 - **Resiliencia:** se probó el reemplazo de un nodo web. RDS registró eventos de failover y el ERP volvió a responder, pero no se confirmó el cambio de zona durante la observación. La recuperación regional completa, el aislamiento de escritores y los objetivos RTO ≤30 min/RPO ≤5 min siguen sin demostrarse.
 - **Presupuesto:** el diseño de producción requiere capacidad redundante y cargos por uso; consulta [Presupuesto de producción](PRESUPUESTO_PRODUCCION.md), sin presentar el límite académico de USD 50 como costo de producción.
 
@@ -128,9 +135,9 @@ Los detalles y el estado de las pruebas están en [RESILIENCIA.md](RESILIENCIA.m
 | Criterio | Qué enseñar o explicar |
 | --- | --- |
 | Evolución V1 → V2 | Explica el cambio de caso a AndesLog y muestra el diagrama: ERP distribuido en dos zonas, RDS Multi-AZ e integración real con Azure. Distingue lo medido de lo que aún se propone. |
-| Amenazas y vulnerabilidades | Expón los riesgos de HTTP, credenciales compartidas de Files, pérdida regional y replicación asíncrona; indica sus controles actuales y lo que falta tratar. |
-| Controles de seguridad | Muestra Security Groups y RDS privado en AWS; en Azure, acceso público deshabilitado de Files/Blob, Private Endpoints y la identidad de la Function. Las alertas por correo requieren confirmación de SNS. |
-| Escalabilidad y tolerancia a fallos | Muestra el ASG con dos instancias y el RDS Multi-AZ. Explica que la VPN privada AWS↔Azure y el failover regional automático siguen pendientes en la cuenta académica. |
+| Amenazas y vulnerabilidades | Expón los riesgos del tramo HTTP interno, credenciales compartidas de Files, pérdida regional y replicación asíncrona; indica sus controles actuales y lo que falta tratar. |
+| Controles de seguridad | Muestra Security Groups y RDS privado en AWS; en Azure, acceso público deshabilitado de Files/Blob, Private Endpoints y la identidad de la Function. SNS se confirmó y el 15/11/2026 se recibió una alerta simulada; ensaya por separado una condición real. |
+| Escalabilidad y tolerancia a fallos | Muestra el ASG con dos instancias, RDS Multi-AZ y las rutas Tailscale para SMB. Explica que la VPN administrada y el failover regional automático siguen pendientes en la cuenta académica. |
 | Evidencias y documentación | Ejecuta readiness, la prueba de negocio y la carga acotada; muestra el evento recibido en la Function o el Blob si tienes conectividad y permisos. Presenta las pruebas históricas de failover como históricas, no como un ensayo nuevo. |
 
 Haz las capturas durante la ventana en que el laboratorio esté activo: después de la baja ya no estarán disponibles el ERP, los dashboards ni los endpoints temporales.

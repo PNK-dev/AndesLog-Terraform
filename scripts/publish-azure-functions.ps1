@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$ExpectedSubscription = '75b45f81-0930-4278-8fd9-896cec6eebe1',
+    [string]$ExpectedSubscription = 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912',
     [switch]$RunSyncNow,
     [switch]$SkipPackagePublish
 )

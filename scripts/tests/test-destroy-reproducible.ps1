@@ -14,8 +14,8 @@ try {
     $awsRoot = Join-Path $root 'aws'; $azureRoot = Join-Path $root 'azure'
     New-Item -ItemType Directory -Force $awsRoot, $azureRoot | Out-Null
     $awsOverlay = Join-Path $awsRoot 'overlay.json'; $azureOverlay = Join-Path $azureRoot 'overlay.json'
-    $ExpectedAzureSubscription = '75b45f81-0930-4278-8fd9-896cec6eebe1'
-    $ExpectedAwsAccount = '406197219647'; $ExpectedHcpOrganization = 'AndesLog'
+    $ExpectedAzureSubscription = 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912'
+    $ExpectedAwsAccount = '740512966122'; $ExpectedHcpOrganization = 'AndesLog'
     $ErpImage = 'ghcr.io/example/erp:v1'; $Action = 'Destroy'
     $SshPrivateKey = Join-Path $root 'missing-ssh-key'
     $script:webInstanceProfileName = 'LabInstanceProfile'; $script:remoteAccessRequested = $true

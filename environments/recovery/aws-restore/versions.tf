@@ -3,7 +3,7 @@ terraform {
 
   cloud {
     workspaces {
-      name = "andeslog-recovery-aws"
+      name = "andeslog-recovery-aws-740512966122"
     }
   }
 

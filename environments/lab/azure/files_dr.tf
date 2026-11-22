@@ -13,6 +13,16 @@ resource "azurerm_storage_account" "files_dr" {
   shared_access_key_enabled       = true
 
   tags = merge(local.common_tags, { Purpose = "corporate-files-regional-replica" })
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data && local.files_dr_enabled ? { retained = true } : {}
+  to       = azurerm_storage_account.files_dr[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.files_dr_account_name}"
 }
 
 resource "azurerm_storage_share" "files_dr" {
@@ -21,6 +31,16 @@ resource "azurerm_storage_share" "files_dr" {
   storage_account_id = azurerm_storage_account.files_dr[0].id
   quota              = var.azure_files_quota_gb
   enabled_protocol   = "SMB"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data && local.files_dr_enabled ? { retained = true } : {}
+  to       = azurerm_storage_share.files_dr[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.files_dr_account_name}/fileServices/default/shares/${var.existing_files_share_name}"
 }
 
 resource "azurerm_virtual_network" "files_dr" {
@@ -41,7 +61,7 @@ resource "azurerm_subnet" "files_dr_private_endpoints" {
   virtual_network_name = azurerm_virtual_network.files_dr[0].name
   address_prefixes     = ["10.22.11.0/24"]
 
-  private_endpoint_network_policies = "Disabled"
+  private_endpoint_network_policies = "NetworkSecurityGroupEnabled"
 }
 
 resource "azurerm_virtual_network_peering" "primary_to_files_dr" {
@@ -102,6 +122,8 @@ resource "azurerm_private_endpoint" "files_dr" {
   }
 
   tags = merge(local.common_tags, { Purpose = "corporate-files-regional-recovery" })
+
+  depends_on = [azurerm_subnet_network_security_group_association.files_dr]
 }
 
 # AzCopy uses Microsoft Entra OAuth for the server-to-server mirror; it never
@@ -112,6 +134,10 @@ resource "azurerm_role_assignment" "files_sync_primary" {
   role_definition_name = "Storage File Data Privileged Reader"
   principal_id         = data.azurerm_client_config.current.object_id
   description          = "Permite al operador leer origen Azure Files con OAuth para sincronización unidireccional."
+
+  # The scope string references the account, not the share resource. For a new
+  # installation the share must exist before assigning permissions on it.
+  depends_on = [azurerm_storage_share.corporate]
 }
 
 resource "azurerm_role_assignment" "files_sync_dr" {
@@ -155,6 +181,15 @@ resource "azurerm_private_dns_resolver" "files_dr" {
   virtual_network_id  = azurerm_virtual_network.files_dr[0].id
 
   tags = merge(local.common_tags, { Purpose = "files-dr-private-dns-resolution" })
+
+  # The regional resolver has the same Azure requirement as the primary: the
+  # VNet must have completed subnet and NSG changes before it is created.
+  depends_on = [
+    azurerm_subnet.files_dr_private_endpoints,
+    azurerm_subnet.files_dr_gateway,
+    azurerm_subnet.files_dr_dns_inbound,
+    azurerm_subnet_network_security_group_association.files_dr,
+  ]
 }
 
 resource "azurerm_private_dns_resolver_inbound_endpoint" "files_dr" {

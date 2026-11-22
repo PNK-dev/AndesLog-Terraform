@@ -29,16 +29,62 @@ function Assert-AndeslogIngressDrNotAutomated([string]$Enabled, [hashtable]$Over
     }
 }
 
-function Assert-AndeslogBackupReplicationNotAutomated([string]$Enabled, [string]$BackupArn, [hashtable]$Overlay) {
-    if ($Enabled -eq 'true' -or $BackupArn -or
-        ($Overlay.ContainsKey('enable_rds_backup_replication') -and $Overlay['enable_rds_backup_replication'] -eq $true)) {
-        throw 'La replicación regional de backups RDS aún no está integrada al despliegue y su baja puede dejar copias facturables. Se detiene para evitar destruirla o declarar una baja completa incorrecta.'
+function Resolve-AndeslogBackupReplication([string]$Enabled, [string]$BackupArn, [object]$Settings, [hashtable]$Overlay, [bool]$Requested) {
+    if ($Enabled -notin @('', 'true', 'false')) { throw 'Estado de respaldo regional inválido; se detiene para evitar destruirla.' }
+    if ($Enabled -eq 'true') {
+        if (-not $Settings -or @('enabled', 'region', 'retention_days', 'kms_alias' | Where-Object { $_ -notin $Settings.PSObject.Properties.Name }).Count -gt 0 -or $Settings.enabled -ne $true) {
+            throw 'Falta la configuración del respaldo regional; se detiene para evitar destruirla.'
+        }
+        $region = [string]$Settings.region
+        $alias = [string]$Settings.kms_alias
+        $days = 0
+        # The enabled output reflects the requested configuration, not whether
+        # AWS has created a replicated backup yet. During first Deploy, the
+        # source DB may not exist until a later apply, so no replica ARN exists.
+        # Permit that state only when this Deploy explicitly requests backups;
+        # otherwise require the ARN to preserve an existing replica.
+        $replicaArnPattern = '^arn:[^:]+:rds:' + [regex]::Escape($region) + ':[0-9]{12}:auto-backup:[A-Za-z0-9-]+$'
+        $missingUnrequestedReplica = (-not $BackupArn -and -not $Requested)
+        $invalidReplicaArn = ($BackupArn -and $BackupArn -notmatch $replicaArnPattern)
+        if ($region -notmatch '^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$' -or $alias -notmatch '^alias/[A-Za-z0-9/_-]+$' -or
+            -not [int]::TryParse([string]$Settings.retention_days, [ref]$days) -or $days -lt 1 -or $days -gt 35 -or
+            $missingUnrequestedReplica -or $invalidReplicaArn) {
+            throw 'Configuración o ARN de respaldo regional inválido; se detiene para evitar destruirla.'
+        }
+        foreach ($entry in @(@('aws_dr_region', $region), @('aws_dr_kms_key_alias', $alias), @('rds_replica_backup_retention_days', $days))) {
+            if ($Overlay.ContainsKey($entry[0]) -and [string]$Overlay[$entry[0]] -cne [string]$entry[1]) {
+                throw 'La configuración local del respaldo regional difiere del estado; se detiene para evitar destruirla.'
+            }
+            $Overlay[$entry[0]] = $entry[1]
+        }
+        if ($Settings.PSObject.Properties.Name -contains 'monitor_role_arn') {
+            $role = [string]$Settings.monitor_role_arn
+            if ($role -and $role -notmatch '^arn:[^:]+:iam::[0-9]{12}:role/.+$') { throw 'Rol del monitor inválido; se detiene para evitar destruirla.' }
+            if ($Overlay.ContainsKey('tailscale_ha_lambda_role_arn') -and [string]$Overlay['tailscale_ha_lambda_role_arn'] -cne $role) {
+                throw 'El rol del monitor regional difiere del estado; se detiene para evitar destruirla.'
+            }
+            if ($role) { $Overlay['tailscale_ha_lambda_role_arn'] = $role }
+        }
+        if ($Settings.PSObject.Properties.Name -contains 'monitor_enabled') {
+            if ($Settings.monitor_enabled -isnot [bool]) { throw 'Estado del monitor inválido; se detiene para evitar destruirla.' }
+            $Overlay['rds_backup_monitor_enabled'] = $Settings.monitor_enabled
+        }
+        $Overlay['enable_rds_backup_replication'] = $true
+        return
+    }
+    if ($BackupArn) { throw 'El ARN regional contradice el estado; se detiene para evitar destruirla.' }
+    if ($Requested) { $Overlay['enable_rds_backup_replication'] = $true }
+    elseif ($Overlay.ContainsKey('enable_rds_backup_replication') -and $Overlay['enable_rds_backup_replication'] -eq $true) {
+        throw 'La configuración solicita una réplica regional no confirmada; se detiene para evitar destruirla.'
     }
 }
 
-function Assert-AndeslogNoManagedRegionalBackup([string]$StateList, [string]$Operation) {
-    if (@($StateList -split "`r?`n") -contains 'aws_db_instance_automated_backups_replication.regional[0]') {
-        throw "El estado contiene replicación experimental de backups RDS. Se detiene $Operation para evitar destruirla o declarar una baja completa con copias que pueden seguir facturándose. Consulta docs/RESILIENCIA.md."
+function Assert-AndeslogNoManagedRegionalBackup([string]$StateList, [string]$Operation, [string]$Enabled = '', [string]$BackupArn = '', [bool]$Requested = $false) {
+    $exists = @($StateList -split "`r?`n") -contains 'aws_db_instance_automated_backups_replication.regional[0]'
+    $newRequestedReplicaNotCreatedYet = ($Operation -eq 'Deploy' -and $Requested -and -not $exists -and -not $BackupArn)
+    if (($exists -and ($Enabled -ne 'true' -or -not $BackupArn)) -or
+        (-not $exists -and (($Enabled -eq 'true' -and -not $newRequestedReplicaNotCreatedYet) -or $BackupArn))) {
+        throw "El estado de backups regionales es inconsistente. Se detiene $Operation para evitar destruirla; consulta docs/RESILIENCIA.md."
     }
 }
 

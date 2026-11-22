@@ -13,7 +13,7 @@ try {
     [IO.File]::WriteAllText($overlayPath, $initial)
     $env:TF_VAR_notification_email = 'example@example.invalid'
     $env:TF_CLOUD_ORGANIZATION = 'AndesLog'
-    function az { $global:LASTEXITCODE = 0; return '75b45f81-0930-4278-8fd9-896cec6eebe1' }
+    function az { $global:LASTEXITCODE = 0; return 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912' }
     function terraform {
         $global:LASTEXITCODE = 0
         switch ($args[0]) {

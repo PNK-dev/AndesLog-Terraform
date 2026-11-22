@@ -164,17 +164,22 @@ try {
     if (-not $BaseUrl) {
         Push-Location $awsRoot
         try {
-            $albDns = (& terraform output -raw alb_dns_name 2>&1 | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0 -or -not $albDns) {
-                throw "No pude leer alb_dns_name del workspace HCP Terraform: $albDns"
+            $erpUrl = (& terraform output -raw erp_public_url 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $erpUrl) {
+                throw "No pude leer erp_public_url del workspace HCP Terraform: $erpUrl"
             }
         } finally {
             Pop-Location
         }
-        if ($albDns -notmatch '^[a-zA-Z0-9.-]+\.elb\.amazonaws\.com$') {
-            throw "El output alb_dns_name no parece un DNS de ALB AWS: $albDns"
+        $stateUri = $null
+        $validHttps = [Uri]::TryCreate($erpUrl, [UriKind]::Absolute, [ref]$stateUri) -and
+            $stateUri.Scheme -eq 'https' -and $stateUri.HostNameType -eq [UriHostNameType]::Dns -and
+            $stateUri.IsDefaultPort -and -not $stateUri.UserInfo -and $stateUri.AbsolutePath -eq '/' -and
+            -not $stateUri.Query -and -not $stateUri.Fragment
+        if (-not $validHttps -and $erpUrl -notmatch '^http://[a-z0-9.-]+\.elb\.amazonaws\.com$') {
+            throw 'El output erp_public_url no corresponde al ERP esperado.'
         }
-        $BaseUrl = "http://$albDns"
+        $BaseUrl = $erpUrl
     }
 
     $baseUri = $null

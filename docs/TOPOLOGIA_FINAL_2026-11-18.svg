@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3900" height="2600" viewBox="0 0 3900 2600">
+<rect width="3900" height="2600" fill="#f5f7fb"/>
+<text x="80" y="87.3" fill="#17324d" font-family="Arial, sans-serif" font-size="52" font-weight="700">ANDESLOG  |  Topología multicloud y resistencia a fallos</text>
+<text x="80" y="133.5" fill="#405770" font-family="Arial, sans-serif" font-size="28" font-weight="400">Arquitectura definida para iniciar.ps1 · revisión 18/11/2026 · AWS + Azure · la evidencia de ejecución se documenta por separado</text>
+<rect x="80" y="180" width="600" height="145" rx="18" fill="white" stroke="#077e71" stroke-width="2"/>
+<text x="100" y="220.4" fill="#077e71" font-family="Arial, sans-serif" font-size="29" font-weight="700">Usuarios del ERP</text>
+<text x="100" y="262.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Navegador · dominio público</text>
+<text x="100" y="297.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">andeslog-erp.wimiline.com</text>
+<rect x="760" y="180" width="950" height="145" rx="18" fill="white" stroke="#7251a3" stroke-width="2"/>
+<text x="780" y="220.4" fill="#7251a3" font-family="Arial, sans-serif" font-size="29" font-weight="700">DNS externo + Azure Traffic Manager</text>
+<text x="780" y="262.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">CNAME estable → perfil trafficmanager.net</text>
+<text x="780" y="297.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">DNS Priority / TTL 30 s; no transporta tráfico web</text>
+<polyline points="680,250 760,250" fill="none" stroke="#7251a3" stroke-width="5" stroke-linejoin="round" stroke-dasharray="11 9"/>
+<polygon points="760.0,250.0 745.1,258.2 745.1,241.8" fill="#7251a3"/>
+<rect x="1790" y="180" width="1150" height="145" rx="18" fill="white" stroke="#077e71" stroke-width="2"/>
+<text x="1810" y="220.4" fill="#077e71" font-family="Arial, sans-serif" font-size="29" font-weight="700">(1) Acceso web cifrado</text>
+<text x="1810" y="262.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">El cliente conecta directamente al ALB de AWS por HTTPS 443</text>
+<text x="1810" y="297.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Traffic Manager comprueba readiness HTTPS:8443; no es un proxy</text>
+<polyline points="1710,250 1790,250" fill="none" stroke="#7251a3" stroke-width="5" stroke-linejoin="round" stroke-dasharray="11 9"/>
+<polygon points="1790.0,250.0 1775.1,258.2 1775.1,241.8" fill="#7251a3"/>
+<rect x="3020" y="180" width="800" height="145" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="3040" y="220.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(2) Personal corporativo · Windows</text>
+<text x="3040" y="262.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Azure VPN Client + Microsoft Entra ID</text>
+<text x="3040" y="297.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Pool remoto 172.30.60.0/24 → Azure Files</text>
+<rect x="80" y="390" width="1670" height="1670" rx="18" fill="#fff9f1" stroke="#c56a10" stroke-width="3"/>
+<text x="120" y="451.7" fill="#c56a10" font-family="Arial, sans-serif" font-size="37" font-weight="700">AWS · us-east-1 · VPC 10.10.0.0/16</text>
+<rect x="140" y="490" width="1550" height="175" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="160" y="530.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">(1) ALB público + certificado ACM</text>
+<text x="160" y="572.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Subredes públicas: 10.10.1.0/24 y 10.10.2.0/24 · Internet Gateway</text>
+<text x="160" y="607.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">HTTPS 443; HTTP 80 redirige · SG limita origen autorizado · targets HTTP:8080</text>
+<text x="160" y="642.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Health check /api/health/live; readiness y alarmas verifican también PostgreSQL</text>
+<rect x="140" y="740" width="740" height="710" rx="18" fill="#fffefb" stroke="#e8bd87" stroke-width="2"/>
+<text x="160" y="783.5" fill="#c56a10" font-family="Arial, sans-serif" font-size="28" font-weight="700">AZ A · zona seleccionada por AWS</text>
+<rect x="170" y="820" width="680" height="165" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="190" y="860.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">EC2 privado · ERP Docker + worker</text>
+<text x="190" y="901.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">10.10.11.0/24 · ASG común a ambas zonas</text>
+<text x="190" y="935.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Flota total: mínimo 2 / inicial 2 / máximo 3</text>
+<text x="190" y="969.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Outbox en PostgreSQL; cookies de sesión firmadas</text>
+<polyline points="800,665 800,820" fill="none" stroke="#c56a10" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="800.0,820.0 791.8,805.1 808.2,805.1" fill="#c56a10"/>
+<rect x="170" y="1045" width="680" height="145" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="190" y="1085.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">NAT Gateway propio de esta AZ</text>
+<text x="190" y="1126.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">NAT en 10.10.1.0/24 · IP pública Elastic</text>
+<text x="190" y="1160.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Egreso: ECR, actualizaciones, APIs y eventos</text>
+<polyline points="510,985 510,1045" fill="none" stroke="#c56a10" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="510.0,1045.0 501.8,1030.1 518.2,1030.1" fill="#c56a10"/>
+<rect x="170" y="1250" width="680" height="145" rx="18" fill="white" stroke="#077e71" stroke-width="2"/>
+<text x="190" y="1290.4" fill="#077e71" font-family="Arial, sans-serif" font-size="29" font-weight="700">(3) Router Tailscale privado</text>
+<text x="190" y="1331.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">t3.micro · 10.10.11.250 · administración SSM</text>
+<text x="190" y="1365.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Tránsito limitado al endpoint Files TCP:445</text>
+<rect x="950" y="740" width="740" height="710" rx="18" fill="#fffefb" stroke="#e8bd87" stroke-width="2"/>
+<text x="970" y="783.5" fill="#c56a10" font-family="Arial, sans-serif" font-size="28" font-weight="700">AZ B · zona seleccionada por AWS</text>
+<rect x="980" y="820" width="680" height="165" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="1000" y="860.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">EC2 privado · ERP Docker + worker</text>
+<text x="1000" y="901.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">10.10.12.0/24 · ASG común a ambas zonas</text>
+<text x="1000" y="935.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Flota total: mínimo 2 / inicial 2 / máximo 3</text>
+<text x="1000" y="969.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Outbox en PostgreSQL; cookies de sesión firmadas</text>
+<polyline points="1610,665 1610,820" fill="none" stroke="#c56a10" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="1610.0,820.0 1601.8,805.1 1618.2,805.1" fill="#c56a10"/>
+<rect x="980" y="1045" width="680" height="145" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="1000" y="1085.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">NAT Gateway propio de esta AZ</text>
+<text x="1000" y="1126.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">NAT en 10.10.2.0/24 · IP pública Elastic</text>
+<text x="1000" y="1160.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Egreso: ECR, actualizaciones, APIs y eventos</text>
+<polyline points="1320,985 1320,1045" fill="none" stroke="#c56a10" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="1320.0,1045.0 1311.8,1030.1 1328.2,1030.1" fill="#c56a10"/>
+<rect x="980" y="1250" width="680" height="145" rx="18" fill="white" stroke="#077e71" stroke-width="2"/>
+<text x="1000" y="1290.4" fill="#077e71" font-family="Arial, sans-serif" font-size="29" font-weight="700">(3) Router Tailscale privado</text>
+<text x="1000" y="1331.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">t3.micro · 10.10.12.250 · administración SSM</text>
+<text x="1000" y="1365.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Tránsito limitado al endpoint Files TCP:445</text>
+<polyline points="850,906 900,906 900,1480 470,1480 470,1520" fill="none" stroke="#c56a10" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="470.0,1520.0 461.8,1505.1 478.2,1505.1" fill="#c56a10"/>
+<polyline points="980,946 930,946 930,1498 1310,1498 1310,1520" fill="none" stroke="#c56a10" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="1310.0,1520.0 1301.8,1505.1 1318.2,1505.1" fill="#c56a10"/>
+<rect x="140" y="1520" width="1550" height="180" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="160" y="1560.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">RDS PostgreSQL · Multi-AZ · 5432 solo desde el SG del ERP</text>
+<text x="160" y="1602.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Primario + standby síncrono en AZ distintas · subredes 10.10.21.0/24 y 10.10.22.0/24</text>
+<text x="160" y="1637.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Privado · almacenamiento cifrado · credenciales maestras administradas · backup 7 días</text>
+<text x="160" y="1672.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Datos de negocio y outbox; el standby no sirve lecturas ni duplica el ERP</text>
+<rect x="140" y="1740" width="1550" height="110" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="160" y="1780.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">Auto Scaling y recuperación de red</text>
+<text x="160" y="1822.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">CPU media objetivo 60%; reemplazo por salud ELB · EventBridge/Lambda vigilan ambos routers</text>
+<rect x="140" y="1885" width="355" height="130" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="160" y="1925.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">ECR privado</text>
+<text x="160" y="1965.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Imagen Docker ERP</text>
+<text x="160" y="1998.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Descarga por NAT</text>
+<rect x="530" y="1885" width="355" height="130" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="550" y="1925.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">IAM + Secrets</text>
+<text x="550" y="1965.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Roles / SSM / secretos</text>
+<text x="550" y="1998.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">EBS y RDS cifrados</text>
+<rect x="920" y="1885" width="355" height="130" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="940" y="1925.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">CloudWatch + SNS</text>
+<text x="940" y="1965.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Dashboard, logs, alertas</text>
+<text x="940" y="1998.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">CPU, 5xx, latencia, HA</text>
+<rect x="1310" y="1885" width="380" height="130" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="1330" y="1925.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">S3 opcional</text>
+<text x="1330" y="1965.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">No activo en esta sesión</text>
+<text x="1330" y="1998.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Versionado / retención</text>
+<rect x="1850" y="390" width="1970" height="1670" rx="18" fill="#f1f8fe" stroke="#1269ac" stroke-width="3"/>
+<text x="1890" y="451.7" fill="#1269ac" font-family="Arial, sans-serif" font-size="37" font-weight="700">AZURE · red corporativa, integración y datos</text>
+<text x="1900" y="540.2" fill="#1269ac" font-family="Arial, sans-serif" font-size="31" font-weight="700">Chile Central · andeslog-lab-vnet · 10.20.0.0/16</text>
+<rect x="1900" y="595" width="600" height="170" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="1920" y="635.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(2) VPN Gateway VpnGw1AZ</text>
+<text x="1920" y="676.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Activo-activo / redundancia zonal</text>
+<text x="1920" y="710.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">GatewaySubnet 10.20.255.0/27</text>
+<text x="1920" y="744.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">P2S OpenVPN + Entra; 3 IP Standard</text>
+<rect x="2540" y="595" width="610" height="170" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="2560" y="635.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">DNS privado + Private Resolver</text>
+<text x="2560" y="676.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Inbound: 10.20.254.4</text>
+<text x="2560" y="710.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Subred 10.20.254.0/28</text>
+<text x="2560" y="744.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">privatelink.file.core.windows.net</text>
+<rect x="3190" y="595" width="570" height="170" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="3210" y="635.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(2)(3)(5) Azure Files ZRS</text>
+<text x="3210" y="676.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Share andeslog · cuota 10 GiB</text>
+<text x="3210" y="710.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">PE fijo 10.20.11.4 · SMB:445</text>
+<text x="3210" y="744.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Red pública OFF; clave SMB aparte</text>
+<polyline points="3415,325 3415,355 3850,355 3850,570 2200,570 2200,595" fill="none" stroke="#1269ac" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="2200.0,595.0 2191.8,580.1 2208.2,580.1" fill="#1269ac"/>
+<polyline points="2200,765 2200,810 3475,810 3475,765" fill="none" stroke="#1269ac" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="3475.0,765.0 3483.2,779.9 3466.8,779.9" fill="#1269ac"/>
+<text x="2360" y="799.8" fill="#1269ac" font-family="Arial, sans-serif" font-size="24" font-weight="400">(2) Acceso privado a la carpeta por SMB</text>
+<rect x="1900" y="875" width="1860" height="185" rx="18" fill="white" stroke="#077e71" stroke-width="2"/>
+<text x="1920" y="915.4" fill="#077e71" font-family="Arial, sans-serif" font-size="29" font-weight="700">(3) Tres routers Tailscale · snet 10.20.30.0/27</text>
+<text x="1920" y="956.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">A: 10.20.30.4 (sin zona fijada) · B: 10.20.30.5 (zona 1) · C: 10.20.30.6 (zona 2)</text>
+<text x="1920" y="990.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Misma ruta 10.20.11.4/32; SNAT hacia Files · claves y rutas aprobadas en la consola Tailscale</text>
+<text x="1920" y="1024.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">ACL: solo TCP 445 desde routers AWS · NSG de endpoints deniega otros orígenes</text>
+<polyline points="1660,1330 1795,1330 1795,965 1900,965" fill="none" stroke="#077e71" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="1900.0,965.0 1885.1,973.2 1885.1,956.8" fill="#077e71"/>
+<polyline points="3475,875 3475,840 3650,840 3650,765" fill="none" stroke="#077e71" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="3650.0,765.0 3658.2,779.9 3641.8,779.9" fill="#077e71"/>
+<text x="1910" y="1123.7" fill="#077e71" font-family="Arial, sans-serif" font-size="26" font-weight="700">(3) Tailscale/WireGuard: prueba y tránsito SMB; los eventos ERP usan el flujo HTTPS inferior.</text>
+<text x="1900" y="1243.2" fill="#1269ac" font-family="Arial, sans-serif" font-size="31" font-weight="700">West US 2 · integración privada · VNet 10.30.0.0/16</text>
+<rect x="1900" y="1290" width="650" height="175" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="1920" y="1330.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(4) Azure Function Flex / Python</text>
+<text x="1920" y="1371.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Entrada HTTPS + firma HMAC</text>
+<text x="1920" y="1405.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">HTTP: 2 always-ready; balanceo zonal</text>
+<text x="1920" y="1439.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Bajo demanda: máximo 3 por grupo</text>
+<rect x="2600" y="1290" width="370" height="175" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="2620" y="1330.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">Private Endpoint</text>
+<text x="2620" y="1371.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Subred 10.30.1.0/27</text>
+<text x="2620" y="1405.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Blob privado</text>
+<text x="2620" y="1439.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">DNS privatelink.blob</text>
+<rect x="3020" y="1290" width="740" height="175" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="3040" y="1330.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(4) Blob ZRS · erp-events</text>
+<text x="3040" y="1371.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Eventos de inventario, pedidos y viajes</text>
+<text x="3040" y="1405.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">UUID idempotente · rol limitado al contenedor</text>
+<text x="3040" y="1439.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Red pública OFF · Shared Key OFF</text>
+<polyline points="1660,885 1765,885 1765,1375 1900,1375" fill="none" stroke="#077e71" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="1900.0,1375.0 1885.1,1383.2 1885.1,1366.8" fill="#077e71"/>
+<polyline points="2550,1380 2600,1380" fill="none" stroke="#077e71" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="2600.0,1380.0 2585.1,1388.2 2585.1,1371.8" fill="#077e71"/>
+<polyline points="2970,1380 3020,1380" fill="none" stroke="#077e71" stroke-width="5" stroke-linejoin="round"/>
+<polygon points="3020.0,1380.0 3005.1,1388.2 3005.1,1371.8" fill="#077e71"/>
+<rect x="1900" y="1510" width="1070" height="130" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="1920" y="1550.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(5) Timer AzureFilesDisasterRecoverySync</text>
+<text x="1920" y="1591.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Cada minuto · FileREST HTTPS privado a origen y réplica</text>
+<text x="1920" y="1625.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">VNet integration 10.30.0.0/27; identidad dedicada / OAuth</text>
+<rect x="3020" y="1510" width="740" height="130" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="3040" y="1550.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">Azure Monitor + Application Insights</text>
+<text x="3040" y="1591.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Trazas, excepciones, atraso de copia y Action Group</text>
+<text x="3040" y="1625.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Host Function: Blob ZRS separado del archivo ERP</text>
+<text x="1900" y="1738.2" fill="#1269ac" font-family="Arial, sans-serif" font-size="31" font-weight="700">Mexico Central · VNet de recuperación 10.22.0.0/16</text>
+<rect x="1900" y="1780" width="1070" height="175" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="1920" y="1820.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">(5) Azure Files DR · copia independiente ZRS</text>
+<text x="1920" y="1861.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Share andeslog · PE en 10.22.11.0/24 · red pública OFF</text>
+<text x="1920" y="1895.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Peering global con Chile y West US 2; DNS privado común</text>
+<text x="1920" y="1929.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">Copia unidireccional; promoción de la réplica manual</text>
+<rect x="3020" y="1780" width="740" height="175" rx="18" fill="white" stroke="#1269ac" stroke-width="2"/>
+<text x="3040" y="1820.4" fill="#1269ac" font-family="Arial, sans-serif" font-size="29" font-weight="700">Blob de respaldo · Chile Central</text>
+<text x="3040" y="1860.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Contenedor backups · ZRS · acceso OAuth</text>
+<text x="3040" y="1893.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Red pública ON; contenedor privado; Shared Key OFF</text>
+<text x="3040" y="1926.9" fill="#405770" font-family="Arial, sans-serif" font-size="23" font-weight="400">Carga de copias bajo operación explícita</text>
+<rect x="80" y="2120" width="1670" height="180" rx="18" fill="white" stroke="#c56a10" stroke-width="2"/>
+<text x="100" y="2160.4" fill="#c56a10" font-family="Arial, sans-serif" font-size="29" font-weight="700">Oregon · us-west-2 · copias regionales de RDS</text>
+<text x="100" y="2202.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">iniciar.ps1 habilita copia de backups automáticos cifrados · retención 7 días</text>
+<text x="100" y="2237.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">KMS + monitor de antigüedad recuperable; restaurar para recuperar el servicio</text>
+<text x="100" y="2272.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">No existe un segundo ERP activo por defecto; una copia no implica failover regional automático</text>
+<rect x="1850" y="2120" width="1970" height="180" rx="18" fill="white" stroke="#7251a3" stroke-width="2"/>
+<text x="1870" y="2160.4" fill="#7251a3" font-family="Arial, sans-serif" font-size="29" font-weight="700">Operación y seguridad transversal</text>
+<text x="1870" y="2203.7" fill="#405770" font-family="Arial, sans-serif" font-size="26" font-weight="400">Terraform + HCP: estados remotos; ejecución local · iniciar.ps1 / detener.ps1</text>
+<text x="1870" y="2239.7" fill="#405770" font-family="Arial, sans-serif" font-size="26" font-weight="400">SG / NSG, redes separadas, TLS, identidades y secretos; ni claves ni datos sensibles en Git</text>
+<text x="1870" y="2275.7" fill="#405770" font-family="Arial, sans-serif" font-size="26" font-weight="400">Baja normal: conserva datos. Baja total: elimina datos con autorización explícita.</text>
+<rect x="80" y="2350" width="3740" height="170" rx="18" fill="#ecf0f6" stroke="#b8c7d8" stroke-width="2"/>
+<text x="105" y="2397.3" fill="#17324d" font-family="Arial, sans-serif" font-size="30" font-weight="700">Lectura del diagrama y alcance</text>
+<text x="105" y="2442.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">(1) Web   (2) Carpeta corporativa   (3) Tránsito privado SMB   (4) Evento de negocio ERP→Azure   (5) Copia de archivos</text>
+<text x="105" y="2476.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Línea verde: datos / tránsito; naranja: tráfico en AWS; azul: acceso corporativo; discontinua morada: resolución DNS.</text>
+<text x="105" y="2510.8" fill="#405770" font-family="Arial, sans-serif" font-size="25" font-weight="400">Opcionales fuera del inicio estándar: VPN S2S IPsec, CloudFront/WAF, BackupAudit/Event Grid, ERP regional y gateway P2S DR.</text>
+<text x="80" y="2566.8" fill="#405770" font-family="Arial, sans-serif" font-size="24" font-weight="400">IPs privadas = valores configurados. IPs públicas, IDs de recursos y direcciones Tailscale 100.x se verifican tras desplegar. Multi-AZ no sustituye recuperación regional.</text>
+</svg>

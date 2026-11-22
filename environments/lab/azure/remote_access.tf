@@ -22,6 +22,16 @@ resource "azurerm_storage_account" "shared_files" {
   public_network_access           = "Disabled"
   shared_access_key_enabled       = true
   tags                            = merge(local.common_tags, { Purpose = "corporate-files" })
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data && var.enable_remote_access && var.create_files_storage_account ? { retained = true } : {}
+  to       = azurerm_storage_account.shared_files[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.files_account_name}"
 }
 
 # Keep the retained academic share, but move its account from LRS to ZRS so an
@@ -60,6 +70,16 @@ resource "azurerm_storage_share" "corporate" {
   storage_account_id = azurerm_storage_account.shared_files[0].id
   quota              = var.azure_files_quota_gb
   enabled_protocol   = "SMB"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data && var.enable_remote_access && var.create_files_storage_account ? { retained = true } : {}
+  to       = azurerm_storage_share.corporate[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.files_account_name}/fileServices/default/shares/${var.existing_files_share_name}"
 }
 
 resource "azurerm_private_dns_zone" "files" {
@@ -85,6 +105,13 @@ resource "azurerm_private_endpoint" "files" {
   location            = azurerm_resource_group.main.location
   subnet_id           = azurerm_subnet.private.id
 
+  ip_configuration {
+    name               = "files-static"
+    private_ip_address = var.files_private_endpoint_ip
+    subresource_name   = "file"
+    member_name        = "file"
+  }
+
   private_service_connection {
     name                           = "${local.prefix}-files-connection"
     private_connection_resource_id = local.files_account_id
@@ -98,4 +125,13 @@ resource "azurerm_private_endpoint" "files" {
   }
 
   tags = merge(local.common_tags, { Purpose = "corporate-files" })
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_tailscale_files_test || var.tailscale_files_private_ip == var.files_private_endpoint_ip
+      error_message = "La IP usada por las reglas de Tailscale debe coincidir con la IP fija del Private Endpoint de Azure Files."
+    }
+  }
+
+  depends_on = [azurerm_subnet_network_security_group_association.files_primary]
 }

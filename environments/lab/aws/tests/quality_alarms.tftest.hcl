@@ -1,6 +1,9 @@
 mock_provider "aws" {
   alias           = "primary"
   override_during = plan
+  mock_data "aws_partition" {
+    defaults = { partition = "aws" }
+  }
 }
 mock_provider "aws" {
   alias           = "secondary"
@@ -8,6 +11,10 @@ mock_provider "aws" {
 }
 mock_provider "random" {
   override_during = plan
+}
+variables {
+  external_erp_certificate_domain = ""
+  external_erp_https_enabled      = false
 }
 override_data {
   target          = data.aws_availability_zones.available
@@ -91,4 +98,35 @@ run "quality_alarms_without_email" {
     condition     = length(aws_cloudwatch_metric_alarm.alb_error_rate.alarm_actions) == 0 && length(aws_cloudwatch_metric_alarm.alb_target_latency.alarm_actions) == 0
     error_message = "Sin correo, las alarmas no deben prometer notificaciones."
   }
+}
+
+run "alb_operator_cidr_is_applied_to_both_listeners" {
+  command = plan
+  providers = {
+    aws    = aws.primary
+    aws.dr = aws.secondary
+    random = random
+  }
+  variables {
+    alb_ingress_cidr    = "203.0.113.9/32"
+    alb_certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/01234567-89ab-cdef-0123-456789abcdef"
+  }
+  assert {
+    condition = (
+      aws_vpc_security_group_ingress_rule.alb_http.cidr_ipv4 == "203.0.113.9/32" &&
+      aws_vpc_security_group_ingress_rule.alb_https[0].cidr_ipv4 == "203.0.113.9/32"
+    )
+    error_message = "Las entradas HTTP y HTTPS del ALB deben respetar el mismo CIDR seleccionado."
+  }
+}
+
+run "alb_rejects_noncanonical_cidr" {
+  command = plan
+  providers = {
+    aws    = aws.primary
+    aws.dr = aws.secondary
+    random = random
+  }
+  variables { alb_ingress_cidr = "203.0.113.9/24" }
+  expect_failures = [var.alb_ingress_cidr]
 }

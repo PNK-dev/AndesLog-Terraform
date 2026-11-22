@@ -21,17 +21,25 @@ if (-not $BaseUrl) {
     if (-not $env:TF_CLOUD_ORGANIZATION) { $env:TF_CLOUD_ORGANIZATION = 'AndesLog' }
     Push-Location $awsRoot
     try {
-        $dns = (& terraform output -raw alb_dns_name 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $dns) { throw 'No se pudo leer la dirección del ERP desde Terraform.' }
-        $BaseUrl = "http://$dns"
+        $BaseUrl = (& terraform output -raw erp_public_url 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $BaseUrl) { throw 'No se pudo leer la dirección del ERP desde Terraform.' }
     } finally { Pop-Location }
 }
 try { $uri = [uri]$BaseUrl } catch { throw 'Dirección ERP inválida.' }
-if ($uri.Scheme -ne 'http' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/' -or
-    ($uri.Host -cne '127.0.0.1' -and $uri.Host -notmatch '^[a-z0-9-]+\.us-east-1\.elb\.amazonaws\.com$')) {
-    throw 'La dirección debe ser el ALB de laboratorio us-east-1 o localhost de prueba.'
+if ($uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/' -or
+    -not (($uri.Scheme -eq 'http' -and $uri.Host -ceq '127.0.0.1') -or
+          ($uri.Scheme -eq 'http' -and $uri.Host -match '^[a-z0-9-]+\.us-east-1\.elb\.amazonaws\.com$') -or
+          ($uri.Scheme -eq 'https' -and $uri.HostNameType -eq [UriHostNameType]::Dns -and $uri.IsDefaultPort))) {
+    throw 'La dirección debe ser HTTPS con un nombre DNS, el ALB del laboratorio o localhost de prueba.'
 }
 $base = $uri.GetLeftPart([UriPartial]::Authority)
+if ($uri.Host -ne '127.0.0.1') {
+    if (-not $env:TF_CLOUD_ORGANIZATION) { $env:TF_CLOUD_ORGANIZATION = 'AndesLog' }
+    Push-Location $awsRoot
+    try { $expectedBase = (& terraform output -raw erp_public_url 2>$null | Out-String).Trim() }
+    finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0 -or $base -cne $expectedBase) { throw 'La dirección no coincide con el ERP del estado Terraform; no se enviarán credenciales.' }
+}
 if (-not (Test-Path -LiteralPath $SecretFile -PathType Leaf)) { throw 'No se encontró el archivo local de credenciales ERP.' }
 $secrets = @{}
 foreach ($line in Get-Content -LiteralPath $SecretFile -Encoding UTF8) {
@@ -53,6 +61,7 @@ function FormPage([string]$Path, $Session) {
 
 try {
     $login = Invoke-WebRequest -Uri "$base/login" -SessionVariable session -UseBasicParsing -TimeoutSec 20
+    $session.Headers['Referer'] = "$base/"
     $body = @{ csrf_token = (Hidden $login.Content 'csrf_token'); username = $secrets['BOOTSTRAP_ADMIN_USERNAME']; password = $secrets['BOOTSTRAP_ADMIN_PASSWORD'] }
     $null = Invoke-WebRequest -Uri "$base/login" -Method Post -Body $body -WebSession $session -UseBasicParsing -TimeoutSec 20
     $suffix = [guid]::NewGuid().ToString('N').Substring(0, 12).ToUpperInvariant()

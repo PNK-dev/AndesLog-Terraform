@@ -3,25 +3,30 @@
 .SYNOPSIS
   Orquesta el laboratorio AndesLog con los estados HCP de AWS y Azure.
 .EXAMPLE
-  .\scripts\lab.ps1 -Action Recreate -ConfirmDataLoss
+  .\scripts\iniciar.ps1
 #>
 param(
     [ValidateSet('Deploy', 'PreviewDestroy', 'Destroy', 'Recreate', 'Status', 'CleanupNat')]
     [string]$Action = 'Status',
     [switch]$ConfirmDataLoss,
     [string]$ExpectedHcpOrganization = 'AndesLog',
-    [string]$ExpectedAwsAccount = '406197219647',
-    [string]$ExpectedAzureSubscription = '75b45f81-0930-4278-8fd9-896cec6eebe1',
+    [string]$ExpectedAwsAccount = '740512966122',
+    [string]$ExpectedAzureSubscription = 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912',
     [string]$AdminPublicCidr = '',
     [string]$SshPrivateKey = "$env:USERPROFILE\.ssh\id_ed25519",
     [string]$AzureUser = 'azureuser',
     [string]$AzureFilesDrLocation = 'mexicocentral',
     [string]$ErpDirectory = '',
     [string]$ErpImage = 'ghcr.io/pnk-dev/andeslog-erp:v1.2.1',
+    [ValidateSet('preserve', 'operator', 'public')]
+    [string]$ErpExposure = 'preserve',
+    [ValidateSet('preserve', 'restricted', 'builtin')]
+    [string]$ErpBlobRole = 'preserve',
     [string]$WebInstanceProfileName = '',
     [string]$RdsExternalMasterSecretArn = '',
     [string]$RdsExternalRotationLambdaArn = '',
     [switch]$EnableAwsRegionalDr,
+    [switch]$EnableRdsRegionalBackups,
     [switch]$EnableBackupAudit,
     [switch]$DisableErpIntegration,
     [switch]$EnableRemoteAccess,
@@ -33,15 +38,33 @@ param(
     [switch]$WafLogsVerified,
     [switch]$WafRulesReviewed,
     [switch]$SkipIntercloudVpn,
+    [switch]$EnableTailscale,
+    [switch]$EnableTailscaleHa,
+    [string]$TailscaleHaRoleArn = '',
+    [switch]$EnableCloudFront,
+    [switch]$EnableManagedErpTls,
+    [string]$ErpDnsName = '',
+    [string]$ErpRoute53ZoneId = '',
     [switch]$DisableInstanceRefresh,
-    [switch]$ResumeUninitializedBootstrap
+    [switch]$ResumeUninitializedBootstrap,
+    [switch]$AdoptRetainedAzureData,
+    [switch]$AdoptRetainedOptionalAzureData,
+    [string]$RdsSnapshot = ''
 )
+
+if ($Action -eq 'Recreate') {
+    throw 'Recreate ya no se admite: la baja conserva datos fuera del estado. Usa detener.ps1 y despues iniciar.ps1 -AdoptRetainedAzureData (tambien -AdoptRetainedOptionalAzureData si conservaste los datos opcionales); asi se importan los datos antes de recrear los servicios.'
+}
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'regional-dr-guard.ps1')
 . (Join-Path $PSScriptRoot 'rds-ephemeral.ps1')
 . (Join-Path $PSScriptRoot 'runtime-consistency-guard.ps1')
+. (Join-Path $PSScriptRoot 'tailscale-guard.ps1')
+. (Join-Path $PSScriptRoot 'tailscale-reconcile.ps1')
+. (Join-Path $PSScriptRoot 'erp-tls-guard.ps1')
+. (Join-Path $PSScriptRoot 'rds-restore-guard.ps1')
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $awsRoot = Join-Path $repo 'environments\lab\aws'
 $azureRoot = Join-Path $repo 'environments\lab\azure'
@@ -102,19 +125,41 @@ function Native([string]$exe, [string[]]$arguments) {
 function Capture([string]$exe, [string[]]$arguments) {
     # Native tools can write informational messages to stderr even on success.
     # In Windows PowerShell 5, Stop otherwise turns those messages into errors.
-    $previousPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $lines = & $exe @arguments 2>&1
-        $code = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $previousPreference }
-    $result = (@($lines | ForEach-Object { if ($null -ne $_) { $_.ToString() } }) -join "`n")
-    if ($code -ne 0) { throw "$exe falló con código $code. $result" }
-    return $result.Trim()
+    $terraformRead = $exe -in @('terraform', 'terraform.exe') -and $arguments.Count -gt 0 -and (
+        $arguments[0] -eq 'output' -or ($arguments.Count -gt 1 -and $arguments[0] -eq 'state' -and $arguments[1] -in @('list', 'show')))
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $lines = & $exe @arguments 2>&1
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previousPreference }
+        $result = (@($lines | ForEach-Object { if ($null -ne $_) { $_.ToString() } }) -join "`n")
+        if ($code -eq 0) { return $result.Trim() }
+        $emptyWorkspaceState = $exe -in @('terraform', 'terraform.exe') -and
+            $arguments.Count -gt 1 -and $arguments[0] -eq 'state' -and $arguments[1] -eq 'list' -and
+            $result -match '(?i)No state file was found'
+        if ($emptyWorkspaceState) { return '' }
+        # HCP discovery can transiently report unsupported cloud integration.
+        # Never retry writes, authentication errors, or unrelated CLI failures.
+        $discoveryError = $result -match '(?i)Unsupported Terraform Enterprise version' -and $result -match '(?is)cloud.{0,100}not supported'
+        $gatewayError = $result -match '(?i)(?:HTTP(?:/\d(?:\.\d)?)?\s+|status(?:\s+code)?\s*[:=]?\s*)(502|503|504)\b'
+        if (-not $terraformRead -or -not ($discoveryError -or $gatewayError) -or $attempt -eq 3) {
+            throw "$exe falló con código $code. $result"
+        }
+        Start-Sleep -Seconds 2
+    }
 }
 function Tf([string]$root, [string[]]$arguments) {
     Push-Location $root
     try {
+        # Azure may reject DNS Resolver creation while any concurrent subnet,
+        # peering or NSG association is still updating the parent VNet.
+        # Serialize Azure changes; AWS remains parallel and no cloud resources
+        # are touched by Terraform's read-only commands.
+        if ($root -eq $azureRoot -and $arguments.Count -gt 0 -and $arguments[0] -in @('plan', 'apply', 'destroy')) {
+            $arguments = @($arguments[0], '-parallelism=1') + @($arguments | Select-Object -Skip 1)
+        }
         $needsPassword = $root -eq $awsRoot -and $arguments.Count -gt 0 -and $arguments[0] -in @('plan', 'apply', 'destroy')
         $secretArn = ''
         if ($needsPassword) { $secretArn = [string](ReadJson $awsOverlay)['rds_external_master_secret_arn'] }
@@ -128,26 +173,27 @@ function Tf([string]$root, [string[]]$arguments) {
 function TfOutput([string]$root, [string]$name) {
     Push-Location $root
     try {
-        # An absent output is normal after a partial destroy. Windows
-        # PowerShell 5 otherwise turns Terraform's stderr into a terminating
-        # NativeCommandError before the exit code can be handled.
-        $previousPreference = $ErrorActionPreference
+        # An absent output is normal after a partial destroy. Authentication
+        # and discovery failures must not masquerade as an empty workspace.
         try {
-            $ErrorActionPreference = 'Continue'
-            $result = & terraform output -raw $name 2>$null
-            $exitCode = $LASTEXITCODE
-        } finally { $ErrorActionPreference = $previousPreference }
-        if ($exitCode -ne 0) { return '' }
-        return ($result | Out-String).Trim()
+            $result = Capture 'terraform' @('output', '-raw', $name)
+        } catch {
+            if ($_.Exception.Message -match '(?i)(Output\s+"[^"]+"\s+not found|No outputs found|could not read state version outputs:\s*resource not found)') { return '' }
+            throw
+        }
+        if ($result -match '(?i)No outputs found') { return '' }
+        return $result.Trim()
     } finally { Pop-Location }
 }
 function TfOutputJson([string]$root, [string]$name) {
     Push-Location $root
     try {
         $raw = Capture 'terraform' @('output', '-json', $name)
-        $parsed = $raw | ConvertFrom-Json
-        if ($parsed.PSObject.Properties.Name -contains 'value') { $parsed = $parsed.value }
-        return (ConvertTo-Json -InputObject $parsed -Depth 20 -Compress)
+        # Named Terraform outputs already contain the value as JSON. Do not
+        # round-trip through PS 5.1: its array metadata can become a synthetic
+        # {value: [...], Count: N} object and turn two routers into one object.
+        $null = $raw | ConvertFrom-Json
+        return $raw.Trim()
     } finally { Pop-Location }
 }
 function SaveJson([string]$path, [object]$value) {
@@ -177,10 +223,90 @@ $script:filesDrGatewayRequested = $EnableFilesDrGateway -or ([bool](ReadJson $az
 $script:remoteAccessRequested = $EnableRemoteAccess -or $script:filesDrGatewayRequested -or ([bool](ReadJson $azureOverlay)['enable_remote_access'])
 $script:intercloudVpnEnabled = -not [bool]$SkipIntercloudVpn
 $script:instanceRefreshEnabled = -not [bool]$DisableInstanceRefresh
+$script:cloudfrontRequested = $EnableCloudFront -or ($savedAwsSettings.ContainsKey('enable_cloudfront') -and $savedAwsSettings['enable_cloudfront'] -eq $true)
+$script:managedTlsRequested = [bool]$EnableManagedErpTls
+$script:externalTlsRequested = $savedAwsSettings.ContainsKey('external_erp_https_enabled') -and $savedAwsSettings['external_erp_https_enabled'] -eq $true
+$script:externalTlsDomain = if ($savedAwsSettings.ContainsKey('external_erp_certificate_domain')) { [string]$savedAwsSettings['external_erp_certificate_domain'] } else { '' }
+$script:erpTlsHostname = $ErpDnsName
+$script:erpTlsZoneId = $ErpRoute53ZoneId
 $script:backupAuditPublished = $false
 $script:asgMinSize = 0
 $script:asgDesiredCapacity = 0
 $script:asgMaxSize = 3
+$script:erpIngressCidr = ''
+$script:erpRestrictedBlobRole = $false
+
+function ResolveErpBlobRole([string]$mode, [string]$existing, [string]$saved) {
+    if ($mode -eq 'restricted') { return $true }
+    if ($mode -eq 'builtin') { return $false }
+    if ($mode -ne 'preserve') { throw 'Modo de permisos Blob no válido.' }
+    $value = if ($existing) { $existing } elseif ($saved) { $saved } else { 'true' }
+    if ($value -notin @('true', 'false')) { throw 'No se pudo comprobar el modo de permisos Blob; se detiene Deploy.' }
+    return $value -eq 'true'
+}
+
+function ResolveErpIngress([string]$mode, [string]$existing, [string]$saved, [string]$admin) {
+    switch ($mode) {
+        'operator' { $value = $admin }
+        'public' { $value = '0.0.0.0/0' }
+        'preserve' { $value = if ($existing) { $existing } elseif ($saved) { $saved } else { '0.0.0.0/0' } }
+        default { throw 'Modo de exposición del ERP no válido.' }
+    }
+    $parts = @($value -split '/')
+    $address = $null
+    $validIp = $parts.Count -eq 2 -and [Net.IPAddress]::TryParse($parts[0], [ref]$address) -and $address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork
+    $prefix = 0
+    if (-not $validIp -or -not [int]::TryParse($parts[1], [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
+        throw 'El CIDR del ALB existente o solicitado no es IPv4 válido; se detiene Deploy.'
+    }
+    if ($mode -eq 'operator' -and $prefix -ne 32) { throw 'El modo operator requiere una IP pública /32.' }
+    return $value
+}
+
+function GetLegacyAlbIngress([string]$stateText) {
+    # Older workspaces have the ingress rule but not the new output. Never
+    # silently reopen a restricted ALB just because an output is absent.
+    $found = [regex]::Matches($stateText, '(?m)^\s*cidr_ipv4\s*=\s*"([^"]+)"\s*$')
+    if ($found.Count -ne 1) { throw 'No se pudo comprobar el CIDR del ALB en el estado anterior; indica -ErpExposure operator o public para decidirlo explícitamente.' }
+    return $found[0].Groups[1].Value
+}
+
+function SaveRecreateSecurityPreferences {
+    # Recreate removes both states before calling Deploy. Capture non-secret
+    # security choices first so a fresh clone cannot silently broaden access.
+    $aw = ReadJson $awsOverlay
+    $az = ReadJson $azureOverlay
+    if ($ErpExposure -eq 'preserve') {
+        $existingIngress = TfOutput $awsRoot 'web_alb_ingress_cidr'
+        if (-not $existingIngress) {
+            Push-Location $awsRoot
+            try {
+                $state = Capture 'terraform' @('state', 'list')
+                if (@($state -split "`r?`n") -contains 'aws_vpc_security_group_ingress_rule.alb_http') {
+                    $rule = Capture 'terraform' @('state', 'show', '-no-color', 'aws_vpc_security_group_ingress_rule.alb_http')
+                    $existingIngress = GetLegacyAlbIngress $rule
+                }
+            } finally { Pop-Location }
+        }
+        $savedIngress = if ($aw.ContainsKey('alb_ingress_cidr')) { [string]$aw['alb_ingress_cidr'] } else { '' }
+        $aw['alb_ingress_cidr'] = ResolveErpIngress 'preserve' $existingIngress $savedIngress $AdminPublicCidr
+    }
+    if ($ErpBlobRole -eq 'preserve') {
+        $existingRole = TfOutput $azureRoot 'erp_ingest_restricted_role_enabled'
+        if (-not $existingRole) {
+            Push-Location $azureRoot
+            try { $state = Capture 'terraform' @('state', 'list') } finally { Pop-Location }
+            if (@($state -split "`r?`n") -contains 'azurerm_role_definition.erp_ingest_blob[0]') {
+                throw 'No se pudo comprobar el rol Blob antes de Recreate; elige -ErpBlobRole restricted o builtin.'
+            }
+        }
+        $savedRole = if ($az.ContainsKey('erp_ingest_restricted_role_enabled')) { [string]$az['erp_ingest_restricted_role_enabled'] } else { '' }
+        $az['erp_ingest_restricted_role_enabled'] = ResolveErpBlobRole 'preserve' $existingRole $savedRole
+    }
+    SaveJson $awsOverlay $aw
+    SaveJson $azureOverlay $az
+}
+
 function RandomSecret {
     $bytes = New-Object byte[] 36
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -246,19 +372,29 @@ function CheckIdentity {
     }
     $account = Capture 'aws' @('sts', 'get-caller-identity', '--query', 'Account', '--output', 'text')
     if ($account -ne $ExpectedAwsAccount) { throw "Cuenta AWS $account, esperada $ExpectedAwsAccount." }
-    if (-not $script:webInstanceProfileName) {
-        foreach ($candidate in @('LabInstanceProfile', 'LabRole')) {
-            $found = & aws iam get-instance-profile --instance-profile-name $candidate --query 'InstanceProfile.InstanceProfileName' --output text --no-cli-pager 2>$null
-            if ($LASTEXITCODE -eq 0 -and $found -and $found -ne 'None') {
-                $script:webInstanceProfileName = "$found"
-                break
+    if ($Action -in @('Deploy', 'Recreate')) {
+        if (-not $script:webInstanceProfileName) {
+            foreach ($candidate in @('LabInstanceProfile', 'LabRole')) {
+                $previousPreference = $ErrorActionPreference
+                try {
+                    # A missing Academy instance profile is an expected result.
+                    # Windows PowerShell can turn redirected native stderr into
+                    # a terminating RemoteException when the preference is Stop.
+                    $ErrorActionPreference = 'Continue'
+                    $found = & aws iam get-instance-profile --instance-profile-name $candidate --query 'InstanceProfile.InstanceProfileName' --output text --no-cli-pager 2>$null
+                    $profileExitCode = $LASTEXITCODE
+                } finally { $ErrorActionPreference = $previousPreference }
+                if ($profileExitCode -eq 0 -and $found -and $found -ne 'None') {
+                    $script:webInstanceProfileName = "$found"
+                    break
+                }
             }
         }
-    }
-    if ($script:webInstanceProfileName) {
-        Say "Usando perfil de instancia existente '$script:webInstanceProfileName'; debe permitir ECR pull y lectura del secreto ERP."
-    } else {
-        Say 'No se detectó un perfil académico existente; Terraform intentará crear un rol mínimo para los nodos ERP.'
+        if ($script:webInstanceProfileName) {
+            Say "Usando perfil de instancia existente '$script:webInstanceProfileName'; debe permitir ECR pull y lectura del secreto ERP."
+        } else {
+            Say 'No se detectó un perfil académico existente; Terraform intentará crear un rol mínimo para los nodos ERP.'
+        }
     }
     $subscription = Capture 'az' @('account', 'show', '--query', 'id', '-o', 'tsv')
     if ($subscription -ne $ExpectedAzureSubscription) { throw "Suscripción Azure $subscription, esperada $ExpectedAzureSubscription." }
@@ -311,6 +447,9 @@ function UpdateOverlays([string[]]$azureGatewayIps, [bool]$nat, [bool]$enableAzu
     $az['subscription_id'] = $ExpectedAzureSubscription
     $az['enable_backup_audit'] = $script:backupAuditRequested
     $az['enable_erp_integration'] = $script:erpIntegrationRequested
+    if ($AdoptRetainedAzureData -or $AdoptRetainedOptionalAzureData) { $az['adopt_retained_data'] = $true }
+    if ($AdoptRetainedOptionalAzureData) { $az['adopt_retained_optional_data'] = $true }
+    $az['erp_ingest_restricted_role_enabled'] = $script:erpRestrictedBlobRole
     $az['enable_remote_access'] = $script:remoteAccessRequested
     $az['enable_files_dr_replica'] = $script:remoteAccessRequested
     $az['enable_files_dr_gateway'] = $script:filesDrGatewayRequested
@@ -336,8 +475,17 @@ function UpdateOverlays([string[]]$azureGatewayIps, [bool]$nat, [bool]$enableAzu
     $aw['bootstrap_instance_enabled'] = $script:bootstrapEnabled
     $aw['web_instance_profile_name'] = $script:webInstanceProfileName
     $aw['enable_erp_integration'] = $script:erpIntegrationRequested
+    $aw['enable_cloudfront'] = [bool]$script:cloudfrontRequested
+    $aw['enable_managed_erp_tls'] = [bool]$script:managedTlsRequested
+    $aw['erp_dns_name'] = $script:erpTlsHostname
+    $aw['erp_route53_zone_id'] = $script:erpTlsZoneId
     $aw['enable_temporary_nat'] = $nat
+    if ($script:erpIngressCidr) { $aw['alb_ingress_cidr'] = $script:erpIngressCidr }
     $aw['rds_deletion_protection'] = $true
+    $aw['rds_skip_final_snapshot'] = $false
+    if (-not $aw.ContainsKey('rds_final_snapshot_identifier') -or -not $aw['rds_final_snapshot_identifier']) {
+        $aw['rds_final_snapshot_identifier'] = 'andeslog-lab-final-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    }
     $aw['waf_phase'] = $script:configuredWafPhase
     $aw['waf_rate_limit'] = $script:configuredWafRateLimit
     $aw['waf_logs_verified'] = [bool]$script:configuredWafLogsVerified
@@ -357,6 +505,25 @@ function EnsureBackupProviders {
         }
     }
 }
+function PublishAzureZip([string[]]$arguments) {
+    # A newly created Flex app can briefly return 502/503/504 from the deploy
+    # endpoint. Retry only these explicit transient responses with the same zip.
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $result = & az @arguments 2>&1
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previousPreference }
+        if ($code -eq 0) { return }
+        $diagnostic = (@($result | ForEach-Object { $_.ToString() }) -join "`n")
+        if ($diagnostic -notmatch '(?i)status\s*code\s*:?\s*(502|503|504)\b' -or $attempt -eq 4) {
+            throw "No se pudo publicar la Function Azure (código $code); revisa su estado y el registro de despliegue antes de reintentar."
+        }
+        Say "El endpoint de despliegue Azure aún no está listo; reintento $attempt de 3 en 15 segundos."
+        Start-Sleep -Seconds 15
+    }
+}
 function DeployErpIntegration {
     if (-not $script:erpIntegrationRequested) { return }
     $appName = TfOutput $azureRoot 'erp_event_function_name'
@@ -373,7 +540,7 @@ function DeployErpIntegration {
     Copy-Item -Path (Join-Path $source '*') -Destination $staging -Recurse -Force
     Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $package -Force
     Say "Publicando ERP event ingest y la réplica de Azure Files por SDK oficial en $appName."
-    Native 'az' @('functionapp', 'deployment', 'source', 'config-zip', '--resource-group', $groupName, '--name', $appName, '--src', $package, '--build-remote', 'true', '--timeout', '300', '--output', 'none')
+    PublishAzureZip @('functionapp', 'deployment', 'source', 'config-zip', '--resource-group', $groupName, '--name', $appName, '--src', $package, '--build-remote', 'true', '--timeout', '300', '--output', 'none')
     $published = $false
     for ($attempt = 1; $attempt -le 18; $attempt++) {
         $functionName = & az functionapp function show --resource-group $groupName --name $appName --function-name ErpEventIngest --query name -o tsv 2>$null
@@ -431,7 +598,9 @@ function PrepareSecrets([string]$dbHost) {
     if (-not $vars.ContainsKey('SECRET_KEY')) { $vars['SECRET_KEY'] = RandomSecret }
     if (-not $vars.ContainsKey('BOOTSTRAP_ADMIN_PASSWORD')) { $vars['BOOTSTRAP_ADMIN_PASSWORD'] = RandomSecret }
     if (-not $vars.ContainsKey('BOOTSTRAP_ADMIN_USERNAME')) { $vars['BOOTSTRAP_ADMIN_USERNAME'] = 'admin' }
-    $vars['APP_ENV'] = 'development'
+    $vars['APP_ENV'] = if ($script:cloudfrontRequested -or $script:managedTlsRequested -or $script:externalTlsRequested) { 'production' } else { 'development' }
+    if ($script:cloudfrontRequested) { $vars['TRUST_CLOUDFRONT_PROTO'] = 'true' } else { $vars.Remove('TRUST_CLOUDFRONT_PROTO') }
+    if ($script:managedTlsRequested -or $script:externalTlsRequested) { $vars['TRUST_PROXY_PROTO'] = 'true' } else { $vars.Remove('TRUST_PROXY_PROTO') }
     if ($script:erpIntegrationRequested) {
         if (-not $script:erpIntegrationPublished -or -not $script:erpIngestUrl -or -not $script:erpIngestSecret) {
             throw 'La Function ERP de Azure no está publicada; no se guarda un secreto incompleto.'
@@ -446,15 +615,42 @@ function PrepareSecrets([string]$dbHost) {
     }
     $vars['DATABASE_URL'] = "postgresql+psycopg://andeslog_app:$([uri]::EscapeDataString($dbPassword))@${dbHost}:5432/andeslog?sslmode=verify-full&sslrootcert=%2Fetc%2Fssl%2Fcerts%2Faws-rds-global-bundle.pem"
     $secretKeys = @('APP_ENV', 'SECRET_KEY', 'DATABASE_URL', 'BOOTSTRAP_ADMIN_USERNAME', 'BOOTSTRAP_ADMIN_PASSWORD')
+    if ($script:cloudfrontRequested) { $secretKeys += 'TRUST_CLOUDFRONT_PROTO' }
+    if ($script:managedTlsRequested -or $script:externalTlsRequested) { $secretKeys += 'TRUST_PROXY_PROTO' }
     if ($script:erpIntegrationRequested) { $secretKeys += @('ERP_AZURE_INGEST_URL', 'ERP_AZURE_INGEST_HMAC_SECRET', 'OUTBOX_POLL_SECONDS') }
     $lines = $secretKeys | ForEach-Object { "$_=$($vars[$_])" }
     if (Test-Path -LiteralPath $secretPath) {
         Protect-AndeslogRuntimeSecret $secretPath
         [IO.File]::WriteAllText($secretPath, (($lines -join "`n") + "`n"), $utf8)
     } else {
-        Restore-AndeslogRuntimeSecret $secretPath ($vars | ConvertTo-Json -Compress)
+        Restore-AndeslogRuntimeSecret $secretPath ($vars | ConvertTo-Json -Compress) $vars['APP_ENV'] $(if ($script:managedTlsRequested -or $script:externalTlsRequested) { 'alb' } else { 'cloudfront' })
     }
     return $dbPassword
+}
+function InvokeDockerBuild([string[]]$arguments) {
+    if ($arguments.Count -eq 0 -or $arguments[0] -cne 'build') { throw 'El reintento solo admite docker build.' }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & docker @arguments 2>&1 | ForEach-Object {
+                $line = $_.ToString()
+                $lines.Add($line)
+                Write-Host $line
+            }
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previousPreference }
+        if ($code -eq 0) { return }
+        $diagnostic = $lines -join "`n"
+        $contextMetadata = $diagnostic -match '(?is)Failed to initialize:.*unable to resolve docker endpoint:.*context.*[\\/]contexts[\\/]meta[\\/][^\r\n]*[\\/]meta\.json'
+        $sharingViolation = $diagnostic -match '(?i)(The process cannot access the file because it is being used by another process|ERROR_SHARING_VIOLATION|sharing violation|0x80070020)'
+        if (-not ($contextMetadata -and $sharingViolation) -or $attempt -eq 3) {
+            throw "docker build falló con código $code."
+        }
+        Say "Docker Desktop tiene bloqueado temporalmente el archivo del contexto; reintento $attempt de 2 en 2 segundos."
+        Start-Sleep -Seconds 2
+    }
 }
 function BuildErp {
     Need 'docker'; Need 'ssh'; Need 'scp'
@@ -463,7 +659,7 @@ function BuildErp {
     }
     Native 'docker' @('info', '--format', '{{.ServerVersion}}')
     Say 'Construyendo imagen ERP linux/amd64 antes de modificar la nube.'
-    Native 'docker' @('build', '--platform', 'linux/amd64', '-t', $ErpImage, $ErpDirectory)
+    InvokeDockerBuild @('build', '--platform', 'linux/amd64', '-t', $ErpImage, $ErpDirectory)
     # BuildKit can attach a fresh provenance attestation on every build. The
     # outer image-index digest may then change even when the runnable image is
     # identical. Identify the linux/amd64 manifest to avoid needless rollouts.
@@ -495,13 +691,41 @@ function PublishErpImage([string]$repositoryUrl, [string]$region) {
     $exists = @($imageList | Where-Object { $null -ne $_ -and $_.PSObject.Properties['imageTag'] -and $_.imageTag -ceq $script:ecrTag }).Count -gt 0
     if (-not $exists) {
         Say "Publicando la imagen ERP inmutable $script:ecrTag en ECR."
-        $password = Capture 'aws' @('ecr', 'get-login-password', '--region', $region, '--no-cli-pager')
+        # Keep the short-lived ECR token out of the user's Docker profile. The
+        # desktop credential helper can be unavailable in non-interactive
+        # PowerShell sessions, so use a private, run-scoped Docker config while
+        # preserving the selected engine context.
+        $previousDockerConfig = $env:DOCKER_CONFIG
+        $dockerConfig = Join-Path $work 'docker-ecr-config'
         try {
-            $password | & docker login --username AWS --password-stdin $registry | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'No se pudo autenticar Docker en ECR.' }
-        } finally { $password = $null }
-        Native 'docker' @('tag', $ErpImage, $image)
-        Native 'docker' @('push', $image)
+            New-Item -ItemType Directory -Path $dockerConfig -ErrorAction Stop | Out-Null
+            $sourceDockerConfig = if ($previousDockerConfig) { $previousDockerConfig } else { Join-Path $env:USERPROFILE '.docker' }
+            $contextName = Capture 'docker' @('context', 'show')
+            $sourceContexts = Join-Path $sourceDockerConfig 'contexts'
+            if ($contextName -ne 'default') {
+                if (-not (Test-Path -LiteralPath $sourceContexts -PathType Container)) {
+                    throw "No se encontró el contexto Docker '$contextName' en la configuración activa."
+                }
+                $targetContexts = Join-Path $dockerConfig 'contexts'
+                New-Item -ItemType Directory -Path $targetContexts -ErrorAction Stop | Out-Null
+                Get-ChildItem -LiteralPath $sourceContexts -Force | Copy-Item -Destination $targetContexts -Recurse -Force
+            }
+            $password = Capture 'aws' @('ecr', 'get-login-password', '--region', $region, '--no-cli-pager')
+            try {
+                $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("AWS:$password"))
+                $dockerConfiguration = [ordered]@{ auths = @{}; currentContext = $contextName }
+                $dockerConfiguration.auths[$registry] = @{ auth = $auth }
+                [IO.File]::WriteAllText((Join-Path $dockerConfig 'config.json'), ($dockerConfiguration | ConvertTo-Json -Depth 5), $utf8)
+                $env:DOCKER_CONFIG = $dockerConfig
+            } finally {
+                $password = $null
+                $auth = $null
+            }
+            Native 'docker' @('tag', $ErpImage, $image)
+            Native 'docker' @('push', $image)
+        } finally {
+            $env:DOCKER_CONFIG = $previousDockerConfig
+        }
     } else {
         Say "La misma versión de imagen $script:ecrTag ya existe en ECR; se reutiliza."
     }
@@ -509,7 +733,12 @@ function PublishErpImage([string]$repositoryUrl, [string]$region) {
 }
 function AssertUninitializedBootstrap([string]$secretArn, [string]$groupName, [string]$imageTag, $overlay) {
     $message = 'No se puede reanudar el bootstrap no inicializado: verifica que el secreto no tenga versiones, el ASG esté vacío y la VM bootstrap esté habilitada.'
-    if (-not $secretArn -or -not $groupName -or $imageTag -cne 'img-bootstrap' -or
+    # A partial first apply can already contain the immutable build tag. Trust
+    # it only when the state agrees with the local deployment overlay.
+    $verifiedImage = $imageTag -ceq 'img-bootstrap' -or (
+        $imageTag -cmatch '^img-[0-9a-f]{24}$' -and $null -ne $overlay -and
+        $overlay.ContainsKey('erp_image_tag') -and $imageTag -ceq [string]$overlay['erp_image_tag'])
+    if (-not $secretArn -or -not $groupName -or -not $verifiedImage -or $null -eq $overlay -or
         -not $overlay.ContainsKey('bootstrap_instance_enabled') -or $overlay['bootstrap_instance_enabled'] -ne $true) { throw $message }
     try {
         $secret = (Capture 'aws' @('secretsmanager', 'describe-secret', '--secret-id', $secretArn, '--output', 'json', '--no-cli-pager')) | ConvertFrom-Json
@@ -777,8 +1006,8 @@ function ScaleWebAsg([string]$groupName, [string]$targetGroupArn, [int]$minimum,
 }
 function StopWebAsg([string]$groupName) {
     if (-not $groupName) { return }
-    $groups = & aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $groupName --query 'AutoScalingGroups[0].AutoScalingGroupName' --output text --no-cli-pager 2>$null
-    if ($LASTEXITCODE -ne 0) { throw 'No se pudo inspeccionar el ASG antes de la baja.' }
+    $groups = Capture 'aws' @('autoscaling', 'describe-auto-scaling-groups', '--auto-scaling-group-names', $groupName,
+                              '--query', 'AutoScalingGroups[0].AutoScalingGroupName', '--output', 'text', '--no-cli-pager')
     if (-not $groups -or $groups -eq 'None') { return }
     $script:asgMinSize = 0
     $script:asgDesiredCapacity = 0
@@ -791,8 +1020,9 @@ function StopWebAsg([string]$groupName) {
     Native 'aws' @('autoscaling', 'update-auto-scaling-group', '--auto-scaling-group-name', $groupName,
                    '--min-size', '0', '--desired-capacity', '0', '--no-cli-pager')
     for ($attempt = 1; $attempt -le 40; $attempt++) {
-        $count = & aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $groupName --query 'length(AutoScalingGroups[0].Instances)' --output text --no-cli-pager 2>$null
-        if ($LASTEXITCODE -eq 0 -and "$count" -eq '0') { return }
+        $count = Capture 'aws' @('autoscaling', 'describe-auto-scaling-groups', '--auto-scaling-group-names', $groupName,
+                                '--query', 'length(AutoScalingGroups[0].Instances)', '--output', 'text', '--no-cli-pager')
+        if ("$count" -eq '0') { return }
         Start-Sleep -Seconds 15
     }
     throw "El ASG $groupName no terminó de vaciarse; se detiene antes de continuar."
@@ -887,12 +1117,83 @@ function DownloadVpnClientProfile([string]$GatewayOutput = 'vpn_gateway_name', [
     catch { throw 'No se pudo descargar el perfil Azure VPN Client. Revisa conectividad y reintenta Deploy.' }
     Say "Perfil P2S guardado en $zip. Impórtalo en Azure VPN Client e inicia sesión con Microsoft Entra ID."
 }
+function InvokeTailscaleStage([string]$filesIp, [string]$azureRouterName, [string]$awsRouterId, [string]$azureGroup, [string]$awsRegion, [string]$scriptDirectory, [bool]$enableHa = $false, [string]$haRoleArn = '') {
+    if (-not $filesIp -or -not $azureRouterName -or -not $awsRouterId -or -not $azureGroup) {
+        throw 'Faltan datos de routers o del endpoint Azure Files; se detiene la configuracion Tailscale.'
+    }
+    $azTail = ReadJson $azureOverlay
+    $awTail = ReadJson $awsOverlay
+    $alreadyHa = $awTail.ContainsKey('enable_tailscale_ha') -and $awTail['enable_tailscale_ha'] -eq $true
+    if (-not $alreadyHa) {
+        Say 'Vinculando routers Tailscale; si es un despliegue nuevo se solicitaran aprobaciones en el navegador.'
+        Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $scriptDirectory 'tailscale-enroll.ps1'), '-AwsInstanceId', $awsRouterId, '-AzureVmName', $azureRouterName, '-AzureResourceGroup', $azureGroup, '-FilesIp', $filesIp, '-AwsRegion', $awsRegion)
+    }
+    foreach ($settings in @($azTail, $awTail)) {
+        $settings['enable_tailscale_files_test'] = $true
+        $settings['tailscale_files_private_ip'] = $filesIp
+    }
+    SaveJson $azureOverlay $azTail
+    SaveJson $awsOverlay $awTail
+    Say 'Aplicando primero la regla de Azure y luego la ruta SMB limitada de AWS.'
+    # Deploy refreshed both complete stacks immediately before this stage.
+    # Only these dependent staging applies skip redundant refresh; final
+    # reconciliation plans still refresh the providers and detect drift.
+    Tf $azureRoot @('apply', '-refresh=false', '-input=false', '-auto-approve', '-no-color')
+    Tf $awsRoot @('apply', '-refresh=false', '-input=false', '-auto-approve', '-no-color')
+    if ($enableHa -or $alreadyHa) {
+        $azTail = ReadJson $azureOverlay
+        $awTail = ReadJson $awsOverlay
+        $azTail['enable_tailscale_ha'] = $true
+        $awTail['enable_tailscale_ha'] = $true
+        if ($haRoleArn) { $awTail['tailscale_ha_lambda_role_arn'] = $haRoleArn }
+        SaveJson $azureOverlay $azTail
+        SaveJson $awsOverlay $awTail
+        Say 'Preparando routers adicionales en zonas diferentes; no se cambia la ruta activa todavía.'
+        Tf $azureRoot @('apply', '-refresh=false', '-input=false', '-auto-approve', '-no-color')
+        Tf $awsRoot @('apply', '-refresh=false', '-input=false', '-auto-approve', '-no-color')
+        # Windows PowerShell 5.1 emits a JSON array as a single pipeline
+        # object; assign first, then wrap it so the elements are counted.
+        $awsRouters = (TfOutputJson $awsRoot 'tailscale_router_ids') | ConvertFrom-Json
+        $awsRouters = @($awsRouters)
+        $azureRouters = (TfOutputJson $azureRoot 'tailscale_router_names') | ConvertFrom-Json
+        $azureRouters = @($azureRouters)
+        if ($awsRouters.Count -ne 2 -or $azureRouters.Count -ne 3) { throw "Terraform devolvió $($awsRouters.Count) routers AWS y $($azureRouters.Count) Azure; se esperaban 2 y 3." }
+        Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $scriptDirectory 'tailscale-enroll.ps1'), '-AwsInstanceId', $awsRouters[0], '-AzureVmName', $azureRouters[0], '-AzureResourceGroup', $azureGroup, '-FilesIp', $filesIp, '-AwsRegion', $awsRegion, '-HighAvailability', '-AdditionalAwsInstanceIds', $awsRouters[1], '-AdditionalAzureVmNames', ($azureRouters[1..2] -join ','))
+        Say 'Comprobando SMB desde cada router AWS antes de activar las rutas redundantes.'
+        Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $scriptDirectory 'test-tailscale-ha.ps1'), '-RouterIds', ($awsRouters -join ','), '-FilesIp', $filesIp, '-AwsRegion', $awsRegion)
+        $awTail = ReadJson $awsOverlay
+        $awTail['tailscale_ha_routers_verified'] = $true
+        $awTail['activate_tailscale_ha_routes'] = $true
+        if ($enableHa) { $awTail['tailscale_ha_controller_enabled'] = $true }
+        SaveJson $awsOverlay $awTail
+        Tf $awsRoot @('apply', '-refresh=false', '-input=false', '-auto-approve', '-no-color')
+    }
+}
 function Deploy {
+    if (Test-Path -LiteralPath (Join-Path $repo '.lab-runtime\pending-rds-final-snapshot.json')) {
+        throw 'Hay una baja RDS pendiente de verificar. Reejecuta detener.ps1 para confirmar su snapshot antes de crear otra base.'
+    }
+    $existingCloudfront = TfOutput $awsRoot 'cloudfront_enabled'
+    if ($existingCloudfront -eq 'true') { $script:cloudfrontRequested = $true }
+    if ($script:cloudfrontRequested -and $script:intercloudVpnEnabled) {
+        throw 'CloudFront requiere -SkipIntercloudVpn: el acceso directo privado al ERP aún no está preparado para este modo.'
+    }
     $existingCheckpoint = TfOutput $azureRoot 'files_dr_checkpoint_enabled'
     $existingEventArchiveDr = TfOutput $azureRoot 'erp_event_archive_replication_enabled'
     $existingIngressDr = TfOutput $azureRoot 'erp_failover_ingest_enabled'
     $existingFilesDrGateway = TfOutput $azureRoot 'files_dr_gateway_name'
     $azureGuardOverlay = ReadJson $azureOverlay
+    $existingBlobRole = TfOutput $azureRoot 'erp_ingest_restricted_role_enabled'
+    $savedBlobRole = if ($azureGuardOverlay.ContainsKey('erp_ingest_restricted_role_enabled')) { [string]$azureGuardOverlay['erp_ingest_restricted_role_enabled'] } else { '' }
+    if ($ErpBlobRole -eq 'preserve' -and -not $existingBlobRole) {
+        Push-Location $azureRoot
+        try { $roleState = Capture 'terraform' @('state', 'list') } finally { Pop-Location }
+        if (@($roleState -split "`r?`n") -contains 'azurerm_role_definition.erp_ingest_blob[0]') {
+            throw 'No se pudo comprobar el rol Blob ya administrado; indica -ErpBlobRole restricted o builtin para elegirlo explícitamente.'
+        }
+    }
+    $script:erpRestrictedBlobRole = ResolveErpBlobRole $ErpBlobRole $existingBlobRole $savedBlobRole
+    if ($script:erpRestrictedBlobRole) { Say 'Ingesta ERP: rol Blob personalizado sin permiso explícito de borrado; requiere prueba real en Azure.' }
     if ($EnableFilesDrGateway) { $azureGuardOverlay['enable_files_dr_gateway'] = $true }
     if (-not $existingFilesDrGateway) {
         Push-Location $azureRoot
@@ -917,6 +1218,8 @@ function Deploy {
     $existingDrRuntimeSecret = TfOutput $awsRoot 'dr_erp_runtime_secret_arn'
     $existingBackupReplication = TfOutput $awsRoot 'rds_backup_replication_enabled'
     $existingReplicatedBackupArn = TfOutput $awsRoot 'rds_replicated_backup_arn'
+    $existingBackupSettings = $null
+    try { $existingBackupSettings = (TfOutputJson $awsRoot 'rds_regional_backup_settings') | ConvertFrom-Json } catch { }
     $existingDrProbeNetwork = TfOutput $awsRoot 'dr_probe_network_enabled'
     $existingDrProbeGroup = TfOutput $awsRoot 'dr_probe_security_group_id'
     $existingMasterSecret = TfOutput $awsRoot 'db_master_secret_arn'
@@ -925,6 +1228,8 @@ function Deploy {
     $existingWafPhase = TfOutput $awsRoot 'web_waf_phase'
     $existingWafRate = TfOutput $awsRoot 'web_waf_rate_limit'
     $guardOverlay = ReadJson $awsOverlay
+    $savedErpIngress = if ($guardOverlay.ContainsKey('alb_ingress_cidr')) { [string]$guardOverlay['alb_ingress_cidr'] } else { '' }
+    $existingErpIngress = TfOutput $awsRoot 'web_alb_ingress_cidr'
     if ($EnableAwsRegionalDr) { $guardOverlay['enable_aws_regional_dr'] = $true }
     if ($RdsExternalMasterSecretArn) { $guardOverlay['rds_external_master_secret_arn'] = $RdsExternalMasterSecretArn }
     if ($RdsExternalRotationLambdaArn) { $guardOverlay['rds_external_rotation_lambda_arn'] = $RdsExternalRotationLambdaArn }
@@ -933,16 +1238,152 @@ function Deploy {
     Assert-AndeslogRegionalProbeNetwork $existingDrProbeNetwork $existingDrProbeGroup $guardOverlay
     Assert-AndeslogRegionalCompute $existingDrCompute $existingDrAlbDns $existingDrCertificate $guardOverlay
     Assert-AndeslogRegionalExperimentNotAutomated $guardOverlay
-    Assert-AndeslogBackupReplicationNotAutomated $existingBackupReplication $existingReplicatedBackupArn $guardOverlay
+    Resolve-AndeslogBackupReplication $existingBackupReplication $existingReplicatedBackupArn $existingBackupSettings $guardOverlay ([bool]$EnableRdsRegionalBackups)
+    if ($EnableRdsRegionalBackups) {
+        $guardOverlay['rds_backup_monitor_enabled'] = $true
+        if (-not $guardOverlay.ContainsKey('tailscale_ha_lambda_role_arn') -and $script:webInstanceProfileName -eq 'LabInstanceProfile') {
+            $guardOverlay['tailscale_ha_lambda_role_arn'] = "arn:aws:iam::$ExpectedAwsAccount`:role/LabRole"
+        }
+    }
+    if ($guardOverlay.ContainsKey('enable_rds_backup_replication') -and $guardOverlay['enable_rds_backup_replication'] -eq $true) { SaveJson $awsOverlay $guardOverlay }
     Assert-AndeslogExternalCredentials $existingExternalSecret $existingRotationLambda $script:rdsExternalSecretArn $script:rdsRotationLambdaArn
     if ($script:rdsExternalSecretArn -and $existingMasterSecret -and $script:rdsExternalSecretArn -cne $existingMasterSecret) {
         throw 'No se permite cambiar el secreto maestro de una base existente con Deploy; prepara y verifica una migración específica.'
     }
     $existingDbEndpoint = TfOutput $awsRoot 'db_endpoint'
+    $externalTlsState = TfOutput $awsRoot 'external_erp_https_enabled'
+    $externalDomainState = TfOutput $awsRoot 'external_erp_certificate_domain'
+    if ($externalDomainState) {
+        if ($script:externalTlsDomain -and $script:externalTlsDomain -cne $externalDomainState) { throw 'El dominio HTTPS externo no coincide con el estado Terraform.' }
+        $script:externalTlsDomain = $externalDomainState
+        $guardOverlay['external_erp_certificate_domain'] = $externalDomainState
+    }
+    if ($externalTlsState -eq 'true') {
+        $script:externalTlsRequested = $true
+        $guardOverlay['external_erp_https_enabled'] = $true
+    } elseif ($script:externalTlsRequested -and $existingDbEndpoint) {
+        throw 'La migración HTTPS de un ERP activo requiere el procedimiento de transición externa.'
+    }
+    if ($existingDbEndpoint -and $script:cloudfrontRequested -and $existingCloudfront -ne 'true') {
+        throw 'La migración de un ERP activo a CloudFront requiere una recreación o un procedimiento de transición validado; no se modifica el despliegue existente.'
+    }
+    $existingManagedTls = TfOutput $awsRoot 'erp_managed_tls_enabled'
+    $existingTlsHostname = TfOutput $awsRoot 'erp_managed_tls_hostname'
+    $existingTlsZone = TfOutput $awsRoot 'erp_managed_tls_zone_id'
+    $tls = Resolve-AndeslogManagedTls $script:managedTlsRequested $existingManagedTls $existingTlsHostname $existingTlsZone $script:erpTlsHostname $script:erpTlsZoneId $existingDbEndpoint
+    $script:managedTlsRequested = [bool]$tls.enabled
+    $script:erpTlsHostname = [string]$tls.hostname
+    $script:erpTlsZoneId = [string]$tls.zone_id
+    if ($script:managedTlsRequested -and $script:cloudfrontRequested) { throw 'HTTPS ACM directo y CloudFront no pueden activarse simultáneamente.' }
+    if ($script:managedTlsRequested -and $script:intercloudVpnEnabled) { throw 'HTTPS ACM directo requiere -SkipIntercloudVpn para impedir el acceso a la aplicación sin pasar por el ALB.' }
+    if ($script:managedTlsRequested) {
+        Say 'Verificando la delegación DNS pública antes de modificar la infraestructura.'
+        Confirm-AndeslogDnsDelegation $script:erpTlsZoneId $script:erpTlsHostname
+    }
     Push-Location $awsRoot
     try { $existingAwsState = Capture 'terraform' @('state', 'list') } finally { Pop-Location }
+    $savedSnapshot = if ($guardOverlay.ContainsKey('rds_restore_snapshot_identifier')) { [string]$guardOverlay['rds_restore_snapshot_identifier'] } else { '' }
+    $currentSnapshot = TfOutput $awsRoot 'db_restore_snapshot_identifier'
+    $databaseInState = @($existingAwsState -split "`r?`n") -contains 'aws_db_instance.main'
+    $snapshotInventoryPath = Join-Path $repo '.lab-runtime\last-rds-final-snapshot.json'
+    if (-not $databaseInState -and -not $RdsSnapshot -and -not $savedSnapshot -and (Test-Path -LiteralPath $snapshotInventoryPath)) {
+        $snapshotInventory = ReadJson $snapshotInventoryPath
+        if ($snapshotInventory['account'] -cne $ExpectedAwsAccount -or $snapshotInventory['region'] -cne 'us-east-1' -or -not $snapshotInventory['id']) {
+            throw 'El inventario local del snapshot no coincide con la cuenta y región esperadas; revísalo antes de desplegar.'
+        }
+        $RdsSnapshot = [string]$snapshotInventory['id']
+        Say "Se restaurará la base desde el último snapshot final guardado: $RdsSnapshot."
+    }
+    $guardOverlay['rds_restore_snapshot_identifier'] = Resolve-AndeslogRdsRestoreSnapshot $RdsSnapshot $savedSnapshot $currentSnapshot $databaseInState
+    SaveJson $awsOverlay $guardOverlay
+    # Experimental Tailscale resources are opt-in and use local overlay values.
+    # A fresh clone must not silently turn the variables off and destroy them.
+    $awsStateAddresses = @($existingAwsState -split "`r?`n")
+    if ($awsStateAddresses -contains 'aws_acm_certificate.external_erp[0]' -and -not $script:externalTlsDomain) {
+        throw 'Existe un certificado externo en el estado, pero falta su dominio en la configuración; Deploy se detiene para preservarlo.'
+    }
+    if ($script:externalTlsDomain) {
+        $guardOverlay['external_erp_certificate_domain'] = $script:externalTlsDomain
+        $guardOverlay['external_erp_https_enabled'] = [bool]$script:externalTlsRequested
+        SaveJson $awsOverlay $guardOverlay
+    }
+    if ($awsStateAddresses -contains 'aws_acm_certificate.erp[0]' -and $existingManagedTls -ne 'true') {
+        throw 'El certificado ERP consta en el estado, pero no se pudo comprobar su configuración; no se modificará la infraestructura.'
+    }
+    if ($awsStateAddresses -contains 'aws_cloudfront_distribution.erp[0]' -and $existingCloudfront -ne 'true') {
+        throw 'CloudFront consta en el estado pero no se pudo confirmar su configuración; se detiene Deploy para no desactivarlo.'
+    }
+    Push-Location $azureRoot
+    try { $existingAzureState = Capture 'terraform' @('state', 'list') } finally { Pop-Location }
+    $azureStateAddresses = @($existingAzureState -split "`r?`n")
+    $tailAzureOverlay = ReadJson $azureOverlay
+    $actualFilesIp = if ($awsStateAddresses -contains 'aws_route.tailscale_files_test[0]' -or
+                         $azureStateAddresses -contains 'azurerm_network_security_rule.files_from_tailscale_test[0]') {
+        TfOutput $azureRoot 'files_private_ip'
+    } else { '' }
+    if ($EnableTailscale) {
+        if ($script:intercloudVpnEnabled -or -not $script:remoteAccessRequested) {
+            throw 'Tailscale requiere -SkipIntercloudVpn y -EnableRemoteAccess; no se modificaron recursos.'
+        }
+        $existingAzureRouter = $azureStateAddresses -contains 'azurerm_linux_virtual_machine.tailscale_router[0]'
+        $tailSshKey = $publicKey
+        if ($existingAzureRouter) {
+            $vmName = TfOutput $azureRoot 'tailscale_staging_router_name'
+            $resourceGroup = TfOutput $azureRoot 'resource_group_name'
+            if (-not $vmName -or -not $resourceGroup) {
+                Push-Location $azureRoot
+                try { $vmState = Capture 'terraform' @('state', 'show', '-no-color', 'azurerm_linux_virtual_machine.tailscale_router[0]') } finally { Pop-Location }
+                if (-not $vmName) { $vmName = Get-AndeslogVmStateAttribute $vmState 'name' }
+                if (-not $resourceGroup) { $resourceGroup = Get-AndeslogVmStateAttribute $vmState 'resource_group_name' }
+            }
+            $tailSshKey = Capture 'az' @('vm', 'show', '--resource-group', $resourceGroup, '--name', $vmName, '--query', 'osProfile.linuxConfiguration.ssh.publicKeys[0].keyData', '-o', 'tsv')
+        }
+        $awsRouteCidr = ''
+        if ($awsStateAddresses -contains 'aws_route.tailscale_files_test[0]') {
+            Push-Location $awsRoot
+            try { $routeState = Capture 'terraform' @('state', 'show', '-no-color', 'aws_route.tailscale_files_test[0]') } finally { Pop-Location }
+            $awsRouteCidr = Get-AndeslogStateCidr $routeState 'destination_cidr_block'
+        }
+        $azureRuleCidr = ''
+        if ($azureStateAddresses -contains 'azurerm_network_security_rule.files_from_tailscale_test[0]') {
+            Push-Location $azureRoot
+            try { $ruleState = Capture 'terraform' @('state', 'show', '-no-color', 'azurerm_network_security_rule.files_from_tailscale_test[0]') } finally { Pop-Location }
+            $azureRuleCidr = Get-AndeslogStateCidr $ruleState 'destination_address_prefix'
+        }
+        Resolve-AndeslogTailscaleSettings $awsStateAddresses $azureStateAddresses $guardOverlay $tailAzureOverlay $actualFilesIp $awsRouteCidr $azureRuleCidr $tailSshKey
+        $hasHaState = ($awsStateAddresses -contains 'aws_instance.tailscale_router[1]') -or ($azureStateAddresses -contains 'azurerm_linux_virtual_machine.tailscale_router[1]')
+        if ($hasHaState) {
+            $haSettings = $null
+            try { $haSettings = (TfOutputJson $awsRoot 'tailscale_ha_settings') | ConvertFrom-Json } catch { }
+            $hasActiveHaRoutes = ($awsStateAddresses -contains 'aws_route_table.tailscale_ha["app-a"]') -or ($awsStateAddresses -contains 'aws_route_table.tailscale_ha["app-b"]')
+            if (-not $haSettings -and $EnableTailscaleHa -and -not $hasActiveHaRoutes -and $guardOverlay['enable_tailscale_ha'] -eq $true -and $tailAzureOverlay['enable_tailscale_ha'] -eq $true) {
+                # A targeted staging apply can create routers before publishing
+                # new outputs. Only resume that incomplete, inactive phase.
+                $haSettings = [pscustomobject]@{ enabled = $true; routes_active = $false; controller_enabled = $true; role_arn = [string]$guardOverlay['tailscale_ha_lambda_role_arn'] }
+            }
+            Resolve-AndeslogTailscaleHaSettings $awsStateAddresses $azureStateAddresses $guardOverlay $tailAzureOverlay $haSettings ([bool]$EnableTailscaleHa)
+        }
+        SaveJson $awsOverlay $guardOverlay
+        SaveJson $azureOverlay $tailAzureOverlay
+    }
+    Assert-AndeslogTailscaleGuard $awsStateAddresses $azureStateAddresses $guardOverlay $tailAzureOverlay $script:intercloudVpnEnabled $actualFilesIp ([bool]$EnableTailscale)
+    if ($ErpExposure -eq 'preserve' -and -not $existingErpIngress -and
+        @($existingAwsState -split "`r?`n") -contains 'aws_vpc_security_group_ingress_rule.alb_http') {
+        Push-Location $awsRoot
+        try { $oldIngressRule = Capture 'terraform' @('state', 'show', '-no-color', 'aws_vpc_security_group_ingress_rule.alb_http') }
+        finally { Pop-Location }
+        $existingErpIngress = GetLegacyAlbIngress $oldIngressRule
+    }
+    $script:erpIngressCidr = ResolveErpIngress $ErpExposure $existingErpIngress $savedErpIngress $AdminPublicCidr
+    if ($script:cloudfrontRequested -and $script:erpIngressCidr -ne '0.0.0.0/0') {
+        throw 'La restricción por CIDR del ALB no restringe a los usuarios detrás de CloudFront. No se cambia el acceso previamente restringido; configura una política específica antes de continuar.'
+    }
+    if ($script:cloudfrontRequested) { Say 'Acceso público HTTPS mediante CloudFront; el ALB acepta solo el origen de CloudFront.' }
+    elseif ($script:managedTlsRequested) { Say "Acceso HTTPS al ERP mediante ACM y Route 53 desde $script:erpIngressCidr." }
+    elseif ($script:externalTlsRequested) { Say "Acceso HTTPS al ERP mediante ACM y DNS externo desde $script:erpIngressCidr." }
+    else { Say "Acceso de red al ERP desde $script:erpIngressCidr. HTTP no cifra credenciales." }
     Assert-AndeslogWaf $existingWafPhase $existingWafRate $existingAwsState $script:configuredWafPhase $script:configuredWafRateLimit ([bool]$script:configuredWafLogsVerified) ([bool]$script:configuredWafRulesReviewed)
-    Assert-AndeslogNoManagedRegionalBackup $existingAwsState 'Deploy'
+    Assert-AndeslogNoManagedRegionalBackup $existingAwsState 'Deploy' $existingBackupReplication $existingReplicatedBackupArn ([bool]$EnableRdsRegionalBackups)
     if (-not $existingDbEndpoint -and @($existingAwsState -split "`r?`n") -contains 'aws_db_instance.main') {
         throw 'La base consta en el estado Terraform, pero no se pudo leer su endpoint; se detiene Deploy antes de modificar recursos.'
     }
@@ -956,10 +1397,10 @@ function Deploy {
             try {
                 $existingRuntime = Get-AndeslogRuntimeSecretString $existingRuntimeArn
                 if (-not (Test-Path -LiteralPath $secretPath)) {
-                    Restore-AndeslogRuntimeSecret $secretPath $existingRuntime
+                    Restore-AndeslogRuntimeSecret $secretPath $existingRuntime $(if ($script:cloudfrontRequested -or $script:managedTlsRequested -or $script:externalTlsRequested) { 'production' } else { 'development' }) $(if ($script:managedTlsRequested -or $script:externalTlsRequested) { 'alb' } else { 'cloudfront' })
                     Say 'Se recuperó el secreto ERP existente en un archivo local privado; no se muestra su contenido.'
                 }
-                Assert-AndeslogRuntimeConsistency $secretPath $existingRuntime
+                Assert-AndeslogRuntimeConsistency $secretPath $existingRuntime $(if ($script:cloudfrontRequested -or $script:managedTlsRequested -or $script:externalTlsRequested) { 'production' } else { 'development' }) $(if ($script:managedTlsRequested -or $script:externalTlsRequested) { 'alb' } else { 'cloudfront' })
             } finally { $existingRuntime = $null }
         }
     }
@@ -999,6 +1440,16 @@ function Deploy {
         throw 'AWS no devolvió todos los datos necesarios para RDS, ECR, secreto, bootstrap, ASG y Target Group.'
     }
 
+    if ($EnableTailscale) {
+        $filesIp = TfOutput $azureRoot 'files_private_ip'
+        $azureRouterName = TfOutput $azureRoot 'tailscale_staging_router_name'
+        $awsRouterId = TfOutput $awsRoot 'tailscale_staging_router_id'
+        $azureGroup = TfOutput $azureRoot 'resource_group_name'
+        $haRole = $TailscaleHaRoleArn
+        if (-not $haRole -and $script:webInstanceProfileName -eq 'LabInstanceProfile') { $haRole = "arn:aws:iam::$ExpectedAwsAccount`:role/LabRole" }
+        InvokeTailscaleStage $filesIp $azureRouterName $awsRouterId $azureGroup $awsRegion $PSScriptRoot ([bool]$EnableTailscaleHa) $haRole
+    }
+
     if ($script:intercloudVpnEnabled) {
         $vpnConfigJson = ReadVpnTunnelConfigJson
         if (-not $vpnConfigJson) { throw 'AWS no devolvió la configuración sensible de sus cuatro túneles VPN.' }
@@ -1030,18 +1481,34 @@ function Deploy {
     InstallErp $dbPassword $dbEndpoint $dbMasterSecretArn $runtimeSecretArn
     TestErpAzureFlow $ErpImage
     ScaleWebAsg $asgName $targetGroup 2 2
-    $alb = TfOutput $awsRoot 'alb_dns_name'
-    if (-not $alb) { throw 'AWS no devolvió alb_dns_name.' }
+    $dnsOverlay = ReadJson $awsOverlay
+    if ($dnsOverlay.ContainsKey('enable_traffic_manager_probe') -and $dnsOverlay['enable_traffic_manager_probe'] -eq $true) {
+        Say 'Actualizando el ALB en la entrada DNS persistente antes de comprobar la URL pública.'
+        $dnsArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'sincronizar-dns.ps1'))
+        if ($env:ANDESLOG_TRAFFIC_MANAGER_NAME) { $dnsArgs += @('-TrafficManagerName', $env:ANDESLOG_TRAFFIC_MANAGER_NAME, '-ErpHostname', $script:externalTlsDomain) }
+        & powershell @dnsArgs
+        if ($LASTEXITCODE -ne 0) { throw 'No se pudo sincronizar la entrada DNS persistente.' }
+    }
+    $erpUrl = TfOutput $awsRoot 'erp_public_url'
+    if (-not $erpUrl) { throw 'AWS no devolvió erp_public_url.' }
+    if ($script:cloudfrontRequested -and $erpUrl -notmatch '^https://[a-z0-9-]+\.cloudfront\.net$') { throw 'La URL HTTPS de CloudFront no es válida.' }
+    if ($script:managedTlsRequested -and $erpUrl -cne "https://$script:erpTlsHostname") { throw 'La URL HTTPS no coincide con el dominio ERP configurado.' }
+    if ($script:externalTlsRequested -and $erpUrl -cne "https://$script:externalTlsDomain") { throw 'La URL HTTPS no coincide con el dominio DNS externo.' }
+    if (-not $script:cloudfrontRequested -and -not $script:managedTlsRequested -and -not $script:externalTlsRequested -and $erpUrl -notmatch '^http://[a-z0-9.-]+\.elb\.amazonaws\.com$') { throw 'La URL del ALB no es válida.' }
     $ready = $false
     for ($attempt = 1; $attempt -le 60; $attempt++) {
         try {
-            $health = Invoke-RestMethod -Uri "http://$alb/api/health/ready" -TimeoutSec 10
+            $health = Invoke-RestMethod -Uri "$erpUrl/api/health/ready" -TimeoutSec 10
             if ($health.status -ne 'ready' -or $health.database -ne 'ok') { throw 'El readiness no confirma PostgreSQL.' }
             $ready = $true
             break
         } catch { Start-Sleep -Seconds 5 }
     }
-    if (-not $ready) { throw "El ALB aún no confirma ERP y PostgreSQL listos en http://$alb/api/health/ready." }
+    if (-not $ready) { throw "El acceso público aún no confirma ERP y PostgreSQL listos en $erpUrl/api/health/ready." }
+    if ($EnableTailscale) {
+        Say 'Comprobando la negociacion SMB entre AWS y el endpoint privado de Azure Files.'
+        Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'test-tailscale-files.ps1'), '-ExpectedAwsAccount', $ExpectedAwsAccount, '-ExpectedAzureSubscription', $ExpectedAzureSubscription)
+    }
 
     $script:bootstrapEnabled = $false
     $azureConnectionsEnabled = [bool]($script:intercloudVpnEnabled -and @($azureGatewayIps).Count -eq 2 -and $script:awsTunnelConfigJson)
@@ -1066,9 +1533,15 @@ function Deploy {
         } finally { Pop-Location }
     }
     Say 'Fase 7/7: verificación final completa.'
-    Say "ERP: http://$alb/ (ASG mínimo 2 nodos en AZ distintas, RDS PostgreSQL Multi-AZ)."
+    Say "ERP: $erpUrl/ (ASG mínimo 2 nodos en AZ distintas, RDS PostgreSQL Multi-AZ)."
     if ($script:intercloudVpnEnabled) {
         Say 'VPN intercloud: BGP dinámico en dos conexiones AWS y cuatro túneles IPsec; gateway Azure activo-activo.'
+    } elseif ($EnableTailscale) {
+        if ($EnableTailscaleHa) {
+            Say 'Intercloud: Tailscale SMB con dos routers AWS y tres Azure; conmutacion controlada. Los eventos del ERP usan HTTPS/HMAC por separado.'
+        } else {
+            Say 'Intercloud: prueba Tailscale SMB entre app-a de AWS y Azure Files; sin redundancia automatica.'
+        }
     } else {
         Say 'VPN intercloud AWS-Azure: no desplegada por -SkipIntercloudVpn; no hay conectividad privada entre nubes.'
     }
@@ -1090,7 +1563,17 @@ function GetRdsForDestroy([string]$identifier) {
 function DestroyLab {
     Push-Location $awsRoot
     try { $backupState = Capture 'terraform' @('state', 'list') } finally { Pop-Location }
-    Assert-AndeslogNoManagedRegionalBackup $backupState 'Destroy'
+    $backupEnabled = TfOutput $awsRoot 'rds_backup_replication_enabled'
+    $backupArn = TfOutput $awsRoot 'rds_replicated_backup_arn'
+    Assert-AndeslogNoManagedRegionalBackup $backupState 'Destroy' $backupEnabled $backupArn
+    if ($backupEnabled -eq 'true') {
+        $backupSettings = $null
+        try { $backupSettings = (TfOutputJson $awsRoot 'rds_regional_backup_settings') | ConvertFrom-Json } catch { }
+        $backupOverlay = ReadJson $awsOverlay
+        Resolve-AndeslogBackupReplication $backupEnabled $backupArn $backupSettings $backupOverlay $false
+        SaveJson $awsOverlay $backupOverlay
+        Say "La baja detendrá la replicación; AWS conserva temporalmente los backups regionales en $($backupSettings.region), que pueden seguir facturándose."
+    }
     $asgName = TfOutput $awsRoot 'web_auto_scaling_group_name'
     StopWebAsg $asgName
     $aw = ReadJson $awsOverlay
@@ -1098,12 +1581,58 @@ function DestroyLab {
     $aw['dr_ecr_force_delete'] = $true
     SaveJson $awsOverlay $aw
     $dbIdentifier = TfOutput $awsRoot 'db_instance_identifier'
+    $finalSnapshotId = ''
+    $dbRegion = TfOutput $awsRoot 'aws_region'
+    $pendingSnapshotPath = Join-Path $repo '.lab-runtime\pending-rds-final-snapshot.json'
+    $pendingSnapshot = ReadJson $pendingSnapshotPath
+    if (Test-Path -LiteralPath $pendingSnapshotPath) {
+        if (-not $dbIdentifier) { $dbIdentifier = 'andeslog-lab-postgres' }
+        if (-not $dbRegion) { $dbRegion = 'us-east-1' }
+        Assert-AndeslogPendingRdsSnapshot $pendingSnapshot $ExpectedAwsAccount $dbRegion $dbIdentifier
+        $finalSnapshotId = [string]$pendingSnapshot['id']
+        Say "Reanudando la verificacion del snapshot pendiente $finalSnapshotId."
+    }
     if (-not $dbIdentifier -and @($backupState -split "`r?`n") -contains 'aws_db_instance.main') {
         throw 'RDS consta en el estado pero no se pudo confirmar su identificador; se detiene la baja.'
     }
     if ($dbIdentifier) {
         if ($dbIdentifier -notmatch '^[a-zA-Z][a-zA-Z0-9-]{0,62}$') { throw 'Identificador RDS inesperado; se detiene la baja.' }
         $db = GetRdsForDestroy $dbIdentifier
+        if ($db -and $db.status -in @('stopped', 'stopping', 'starting')) {
+            if ($db.status -eq 'stopping') {
+                Say 'Esperando a que RDS termine de detenerse antes de retirar la replicación regional.'
+                Native 'aws' @('rds', 'wait', 'db-instance-stopped', '--db-instance-identifier', $dbIdentifier)
+                $db = GetRdsForDestroy $dbIdentifier
+            }
+            if ($db.status -eq 'stopped') {
+                Say 'Iniciando temporalmente RDS para detener la replicación de backups de forma segura.'
+                Native 'aws' @('rds', 'start-db-instance', '--db-instance-identifier', $dbIdentifier, '--query', 'DBInstance.DBInstanceIdentifier', '--output', 'text')
+            }
+            Native 'aws' @('rds', 'wait', 'db-instance-available', '--db-instance-identifier', $dbIdentifier)
+            $db = GetRdsForDestroy $dbIdentifier
+        }
+        if ($db) {
+            Push-Location $awsRoot
+            try { $rdsState = Capture 'terraform' @('state', 'show', '-no-color', 'aws_db_instance.main') } finally { Pop-Location }
+            $snapshotPolicy = Get-AndeslogRdsDestroySnapshotPolicy $rdsState
+            if (-not $snapshotPolicy.skip) {
+                if ($finalSnapshotId -and $finalSnapshotId -cne $snapshotPolicy.id) {
+                    throw 'El snapshot pendiente no coincide con la politica RDS aplicada; no se elimina la base.'
+                }
+                $finalSnapshotId = $snapshotPolicy.id
+                Say "Terraform tiene registrado el snapshot final $finalSnapshotId."
+            } elseif ($finalSnapshotId) {
+                Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'backup-rds.ps1'), '-Action', 'Status', '-SnapshotId', $finalSnapshotId, '-DbIdentifier', $dbIdentifier, '-Region', $dbRegion, '-ExpectedAwsAccount', $ExpectedAwsAccount, '-ExpectedHcpOrganization', $ExpectedHcpOrganization)
+            } elseif ($db.status -ne 'deleting') {
+                # Old states may have skip_final_snapshot=true. Create and
+                # verify a separate manual copy before allowing deletion.
+                $finalSnapshotId = 'andeslog-lab-manual-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+                Say "El estado anterior omite el snapshot final; se creará primero la copia manual $finalSnapshotId."
+                Native 'powershell' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'backup-rds.ps1'), '-Action', 'Create', '-Execute', '-SnapshotId', $finalSnapshotId, '-ExpectedAwsAccount', $ExpectedAwsAccount, '-ExpectedHcpOrganization', $ExpectedHcpOrganization)
+            } else {
+                throw 'RDS ya se está eliminando sin snapshot final registrado; verifica la copia manual antes de continuar.'
+            }
+        }
         if ($db -and $db.status -eq 'deleting') {
             Say 'RDS ya estaba eliminándose; se espera su finalización antes de continuar.'
             for ($attempt = 1; $attempt -le 60 -and $db; $attempt++) {
@@ -1129,8 +1658,37 @@ function DestroyLab {
             if (-not $unprotected) { throw 'RDS todavía tiene protección de borrado; vuelve a comprobar antes de reintentar.' }
         }
     }
+    if ($finalSnapshotId) {
+        $pending = @{ id = $finalSnapshotId; db = $dbIdentifier; account = $ExpectedAwsAccount; region = $dbRegion }
+        Assert-AndeslogPendingRdsSnapshot $pending $ExpectedAwsAccount 'us-east-1' 'andeslog-lab-postgres'
+        $inventoryDirectory = Split-Path -Parent $pendingSnapshotPath
+        if (-not (Test-Path -LiteralPath $inventoryDirectory)) { New-Item -ItemType Directory -Path $inventoryDirectory -Force | Out-Null }
+        # Persist intent BEFORE deletion: Terraform can remove RDS from state
+        # and then fail elsewhere. A retry must still verify this exact backup.
+        SaveJson $pendingSnapshotPath $pending
+    }
     Say 'Destruyendo primero AWS: ASG, NAT, Site-to-Site VPN y PostgreSQL Multi-AZ.'
     Tf $awsRoot @('destroy', '-input=false', '-auto-approve', '-no-color')
+    if ($finalSnapshotId) {
+        if ($dbRegion -notmatch '^[a-z]{2}-[a-z]+-[0-9]+$') { throw 'No se pudo confirmar la región para verificar el snapshot final de RDS.' }
+        Say "Verificando el snapshot final $finalSnapshotId antes de continuar con Azure."
+        Native 'aws' @('rds', 'wait', 'db-snapshot-available', '--region', $dbRegion, '--db-snapshot-identifier', $finalSnapshotId, '--no-cli-pager')
+        $snapshotQuery = 'DBSnapshots[0].{id:DBSnapshotIdentifier,db:DBInstanceIdentifier,arn:DBSnapshotArn,status:Status,encrypted:Encrypted,type:SnapshotType}'
+        $snapshot = (Capture 'aws' @('rds', 'describe-db-snapshots', '--region', $dbRegion, '--db-snapshot-identifier', $finalSnapshotId, '--query', $snapshotQuery, '--output', 'json', '--no-cli-pager')) | ConvertFrom-Json
+        if ($null -eq $snapshot -or $snapshot.id -cne $finalSnapshotId -or $snapshot.db -cne $dbIdentifier -or
+            $snapshot.arn -cne "arn:aws:rds:${dbRegion}:${ExpectedAwsAccount}:snapshot:${finalSnapshotId}" -or
+            $snapshot.status -cne 'available' -or $snapshot.encrypted -ne $true -or $snapshot.type -cne 'manual') {
+            throw 'No se pudo verificar el snapshot final cifrado de la base esperada; revisa RDS antes de continuar.'
+        }
+        $inventoryDirectory = Join-Path $repo '.lab-runtime'
+        if (-not (Test-Path -LiteralPath $inventoryDirectory)) { New-Item -ItemType Directory -Path $inventoryDirectory -Force | Out-Null }
+        SaveJson (Join-Path $inventoryDirectory 'last-rds-final-snapshot.json') @{ id = $finalSnapshotId; arn = $snapshot.arn; account = $ExpectedAwsAccount; region = $dbRegion }
+        # If Azure teardown fails later, do not reuse the older restore source.
+        $aw['rds_restore_snapshot_identifier'] = $finalSnapshotId
+        SaveJson $awsOverlay $aw
+        Remove-Item -LiteralPath $pendingSnapshotPath -Force
+        Say 'Snapshot final cifrado disponible; su identificador quedó guardado localmente y puede seguir generando cargos.'
+    }
 
     $az = ReadJson $azureOverlay
     $az['subscription_id'] = $ExpectedAzureSubscription
@@ -1138,29 +1696,36 @@ function DestroyLab {
     SaveJson $azureOverlay $az
     # Do not infer data ownership from a missing machine-local overlay. A fresh
     # clone can have the same remote state with either Azure Files resource.
-    # Preserve the share first, both account variants, then the group itself.
+    # Preserve data children before their accounts, then the resource group.
+    # The resources remain billable and must be explicitly re-adopted later.
     Push-Location $azureRoot
     try {
         $stateList = @(& terraform state list 2>$null | ForEach-Object { $_.Trim() })
         if ($LASTEXITCODE -ne 0) { throw 'No se pudo inspeccionar el estado Azure; se detiene la baja para proteger Azure Files.' }
-        foreach ($address in @('azurerm_storage_share.corporate[0]', 'azurerm_storage_account.shared_files[0]',
-                                'azurerm_storage_account.shared_files_existing[0]', 'azurerm_resource_group.main')) {
+        foreach ($address in @('azurerm_storage_share.corporate[0]', 'azurerm_storage_share.files_dr[0]',
+                                'azurerm_storage_container.backup_audit[0]', 'azurerm_storage_container.files_dr_checkpoint[0]',
+                                'azurerm_storage_container.erp_archive_dr[0]', 'azurerm_storage_container.erp_failover_intake[0]',
+                                'azurerm_storage_container.backups', 'azurerm_storage_container.erp_events[0]',
+                                'azurerm_storage_account.shared_files[0]', 'azurerm_storage_account.shared_files_existing[0]',
+                                'azurerm_storage_account.files_dr[0]', 'azurerm_storage_account.backups',
+                                'azurerm_storage_account.erp_events[0]', 'azurerm_storage_account.erp_archive_dr[0]', 'azurerm_resource_group.main')) {
             if ($stateList -contains $address) {
                 Say "Conservando $address fuera del estado antes de destruir recursos temporales."
                 Native 'terraform' @('state', 'rm', '-lock-timeout=5m', $address)
             }
         }
     } finally { Pop-Location }
-    Say 'Destruyendo el gateway regional de recuperación, la copia Azure Files, DNS privado, endpoints, Blob y Function. El share primario existente se conserva.'
+    Say 'Destruyendo gateways, redes, endpoints y Functions; se conservan las cuentas de datos y sus contenidos.'
     Tf $azureRoot @('destroy', '-input=false', '-auto-approve', '-no-color')
     Remove-Item -LiteralPath $awsOverlay, $azureOverlay -ErrorAction SilentlyContinue
-    Say 'Azure Files primario y su Resource Group se conservaron fuera de Terraform; revisa también que el grupo no contenga otros recursos facturables.'
+    Say 'Azure Files principal y réplica, Blob y su Resource Group se conservaron fuera del estado y pueden seguir generando cargos.'
     Say 'Estados cloud destruidos. El secreto local de acceso ERP se conserva para un despliegue posterior.'
+    if ($backupEnabled -eq 'true') { Say "Verifica los backups retenidos $backupArn en la región $($backupSettings.region); mantienen cargos hasta su vencimiento o eliminación explícita." }
 }
 
 try {
     if (($Action -eq 'Destroy' -or $Action -eq 'Recreate') -and -not $ConfirmDataLoss) {
-        throw 'Destroy/Recreate borra PostgreSQL, Azure Blob y la copia regional de Azure Files. Repite con -ConfirmDataLoss.'
+        throw 'Destroy/Recreate elimina la infraestructura activa y puede interrumpir servicios. Repite con -ConfirmDataLoss tras revisar los datos y snapshots conservados.'
     }
     if (($script:rdsExternalSecretArn -and -not $script:rdsRotationLambdaArn) -or ($script:rdsRotationLambdaArn -and -not $script:rdsExternalSecretArn)) {
         throw 'Para credenciales maestras externas se requieren ambos ARN: secreto y Lambda de rotación.'
@@ -1183,8 +1748,8 @@ try {
             $filesAccount = TfOutput $azureRoot 'files_storage_account_name'
             if ($filesAccount) { Say "Azure Files: $filesAccount" }
             else { Say 'Azure Files no está disponible en los outputs; la cuenta conservada puede seguir existiendo en Azure.' }
-            $albName = TfOutput $awsRoot 'alb_dns_name'
-            if ($albName) { Say "ERP: http://$albName/" }
+            $erpUrl = TfOutput $awsRoot 'erp_public_url'
+            if ($erpUrl) { Say "ERP: $erpUrl/" }
             else { Say 'La dirección del ERP no está disponible en los outputs Terraform.' }
         }
         'Deploy' { Deploy }
@@ -1194,7 +1759,17 @@ try {
         }
         'Destroy' { DestroyLab }
         'Recreate' {
+            $tls = Resolve-AndeslogManagedTls $script:managedTlsRequested (TfOutput $awsRoot 'erp_managed_tls_enabled') (TfOutput $awsRoot 'erp_managed_tls_hostname') (TfOutput $awsRoot 'erp_managed_tls_zone_id') $script:erpTlsHostname $script:erpTlsZoneId ''
+            $script:managedTlsRequested = [bool]$tls.enabled
+            $script:erpTlsHostname = [string]$tls.hostname
+            $script:erpTlsZoneId = [string]$tls.zone_id
+            if ($script:managedTlsRequested) {
+                if ($script:cloudfrontRequested) { throw 'HTTPS ACM directo y CloudFront no pueden activarse simultáneamente.' }
+                if ($script:intercloudVpnEnabled) { throw 'HTTPS ACM directo requiere -SkipIntercloudVpn para impedir el acceso a la aplicación sin pasar por el ALB.' }
+                Confirm-AndeslogDnsDelegation $script:erpTlsZoneId $script:erpTlsHostname
+            }
             BuildErp
+            SaveRecreateSecurityPreferences
             DestroyLab
             Deploy
         }

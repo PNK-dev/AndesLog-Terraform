@@ -31,6 +31,7 @@ locals {
     var.ssh_public_key != "" ? try(aws_key_pair.admin[0].key_name, null) : null
   )
   bucket_name = "${replace(lower(var.project), "/[^a-z0-9-]/", "-")}-${var.environment}-${data.aws_caller_identity.current.account_id}-backups"
+  ubuntu_ami_id = var.ubuntu_ami_id != "" ? var.ubuntu_ami_id : one(data.aws_ami.ubuntu_2404[*].id)
 }
 
 data "aws_caller_identity" "current" {}
@@ -46,6 +47,7 @@ data "aws_availability_zones" "available" {
 }
 
 data "aws_ami" "ubuntu_2404" {
+  count       = var.ubuntu_ami_id == "" ? 1 : 0
   most_recent = true
   owners      = ["099720109477"] # Canonical
 
@@ -63,17 +65,6 @@ data "aws_ami" "ubuntu_2404" {
     name   = "virtualization-type"
     values = ["hvm"]
   }
-}
-
-data "aws_rds_orderable_db_instance" "main" {
-  engine                       = "postgres"
-  engine_version               = var.rds_engine_version
-  instance_class               = var.rds_instance_class
-  storage_type                 = "gp3"
-  supports_multi_az            = true
-  supports_storage_encryption  = true
-  supports_storage_autoscaling = true
-  vpc                          = true
 }
 
 resource "aws_key_pair" "admin" {
@@ -137,7 +128,10 @@ resource "aws_route_table" "private" {
 resource "aws_route_table_association" "private" {
   for_each       = local.private_subnets
   subnet_id      = aws_subnet.this[each.key].id
-  route_table_id = aws_route_table.private[each.key].id
+  route_table_id = var.activate_tailscale_ha_routes && contains(keys(local.app_subnets), each.key) ? aws_route_table.tailscale_ha[each.key].id : aws_route_table.private[each.key].id
+  # Keep the previous association until both HA route tables have their
+  # endpoint and egress routes. The controller changes only their /32 target.
+  depends_on = [aws_route.tailscale_ha_files, aws_route.tailscale_ha_nat]
 }
 
 resource "aws_eip" "temporary_nat" {
@@ -202,17 +196,18 @@ resource "aws_security_group" "db" {
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
   security_group_id = aws_security_group.alb.id
   description       = "HTTP al ALB; redirige a HTTPS cuando hay un certificado ACM configurado."
-  cidr_ipv4         = "0.0.0.0/0"
+  cidr_ipv4         = var.enable_cloudfront ? null : var.alb_ingress_cidr
+  prefix_list_id    = var.enable_cloudfront ? data.aws_ec2_managed_prefix_list.cloudfront[0].id : null
   ip_protocol       = "tcp"
   from_port         = 80
   to_port           = 80
 }
 
 resource "aws_vpc_security_group_ingress_rule" "alb_https" {
-  count             = var.alb_certificate_arn == "" ? 0 : 1
+  count             = local.erp_alb_https_enabled ? 1 : 0
   security_group_id = aws_security_group.alb.id
   description       = "HTTPS publico del ERP con certificado ACM."
-  cidr_ipv4         = "0.0.0.0/0"
+  cidr_ipv4         = var.alb_ingress_cidr
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443
@@ -440,11 +435,30 @@ resource "aws_iam_instance_profile" "web" {
   tags  = merge(local.common_tags, { Purpose = "web-instance-profile" })
 }
 
+data "aws_partition" "web_profile" {
+  count = var.web_instance_profile_name == "" ? 1 : 0
+}
+
+# The deployment diagnostics use SSM Run Command on the ERP nodes, including
+# the private Files connectivity check. Keep this capability when Terraform
+# creates the profile, without modifying Academy's externally managed role.
+resource "aws_iam_role_policy_attachment" "web_ssm" {
+  count      = var.web_instance_profile_name == "" ? 1 : 0
+  role       = aws_iam_role.web[0].name
+  policy_arn = "arn:${data.aws_partition.web_profile[0].partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
 resource "aws_launch_template" "web" {
   name_prefix   = "${local.prefix}-web-"
-  image_id      = data.aws_ami.ubuntu_2404.id
+  image_id      = local.ubuntu_ami_id
   instance_type = var.web_instance_type
   key_name      = local.key_name
+
+  # CPU target tracking requires timely metrics; basic monitoring samples only
+  # every five minutes and delays both scale-out and the controlled scale test.
+  monitoring {
+    enabled = true
+  }
 
   vpc_security_group_ids = [aws_security_group.web.id]
 
@@ -494,6 +508,8 @@ resource "aws_launch_template" "web" {
   }
 
   depends_on = [
+    aws_iam_role_policy.web_runtime,
+    aws_iam_role_policy_attachment.web_ssm,
     aws_route.temporary_nat_egress,
     aws_vpc_security_group_egress_rule.web_dns_tcp,
     aws_vpc_security_group_egress_rule.web_dns_udp,
@@ -585,7 +601,7 @@ resource "aws_autoscaling_policy" "web_cpu" {
 
 resource "aws_instance" "bootstrap" {
   count                       = var.bootstrap_instance_enabled ? 1 : 0
-  ami                         = data.aws_ami.ubuntu_2404.id
+  ami                         = local.ubuntu_ami_id
   instance_type               = var.web_instance_type
   subnet_id                   = aws_subnet.this["public-a"].id
   vpc_security_group_ids      = [aws_security_group.web.id, aws_security_group.bootstrap.id]
@@ -624,18 +640,27 @@ resource "aws_db_subnet_group" "main" {
   tags        = merge(local.common_tags, { Name = "${local.prefix}-db-subnets", Purpose = "database" })
 }
 
+data "aws_db_snapshot" "erp_restore" {
+  count                  = var.rds_restore_snapshot_identifier != "" ? 1 : 0
+  db_snapshot_identifier = var.rds_restore_snapshot_identifier
+  snapshot_type          = "manual"
+}
+
 resource "aws_db_instance" "main" {
-  identifier                      = "${local.prefix}-postgres"
-  engine                          = "postgres"
-  engine_version                  = data.aws_rds_orderable_db_instance.main.engine_version
-  instance_class                  = var.rds_instance_class
-  db_name                         = "andeslog"
-  username                        = "andeslog_master"
-  manage_master_user_password     = var.rds_external_master_secret_arn == "" ? true : null
-  password_wo                     = var.rds_external_master_secret_arn == "" ? null : var.rds_master_password
-  password_wo_version             = var.rds_external_master_secret_arn == "" ? null : 1
-  allocated_storage               = 20
-  max_allocated_storage           = 100
+  identifier                  = "${local.prefix}-postgres"
+  engine                      = "postgres"
+  engine_version              = var.rds_restore_snapshot_identifier == "" ? var.rds_engine_version : null
+  instance_class              = var.rds_instance_class
+  db_name                     = var.rds_restore_snapshot_identifier == "" ? "andeslog" : null
+  username                    = var.rds_restore_snapshot_identifier == "" ? "andeslog_master" : null
+  snapshot_identifier         = var.rds_restore_snapshot_identifier == "" ? null : var.rds_restore_snapshot_identifier
+  manage_master_user_password = var.rds_external_master_secret_arn == "" ? true : null
+  password_wo                 = var.rds_external_master_secret_arn == "" ? null : var.rds_master_password
+  password_wo_version         = var.rds_external_master_secret_arn == "" ? null : 1
+  # A restored snapshot may already exceed the original 20 GiB and may have a
+  # newer engine version. Inherit both rather than attempting a shrink/downgrade.
+  allocated_storage               = var.rds_restore_snapshot_identifier == "" ? 20 : null
+  max_allocated_storage           = var.rds_restore_snapshot_identifier == "" ? 100 : max(100, ceil(data.aws_db_snapshot.erp_restore[0].allocated_storage * 1.2))
   storage_type                    = "gp3"
   storage_encrypted               = true
   multi_az                        = true
@@ -652,6 +677,17 @@ resource "aws_db_instance" "main" {
   apply_immediately               = false
 
   lifecycle {
+    precondition {
+      condition = var.rds_restore_snapshot_identifier == "" || try(
+        data.aws_db_snapshot.erp_restore[0].status == "available" &&
+        data.aws_db_snapshot.erp_restore[0].encrypted &&
+        data.aws_db_snapshot.erp_restore[0].engine == "postgres" &&
+        split(":", data.aws_db_snapshot.erp_restore[0].db_snapshot_arn)[3] == var.aws_region &&
+        split(":", data.aws_db_snapshot.erp_restore[0].db_snapshot_arn)[4] == data.aws_caller_identity.current.account_id,
+        false
+      )
+      error_message = "El snapshot debe estar disponible, cifrado, ser PostgreSQL y pertenecer a esta cuenta y región."
+    }
     precondition {
       condition     = (var.rds_backup_retention_days == null ? var.backup_retention_days : var.rds_backup_retention_days) <= 35
       error_message = "RDS admite hasta 35 días: define rds_backup_retention_days si la retención S3 es mayor."
@@ -706,14 +742,34 @@ resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.web.arn
   port              = 80
   protocol          = "HTTP"
+  # Install HTTPS before redirecting HTTP during an in-place TLS migration.
+  depends_on = [aws_lb_listener.https]
 
-  default_action {
-    type             = var.alb_certificate_arn == "" ? "forward" : "redirect"
-    target_group_arn = var.alb_certificate_arn == "" ? aws_lb_target_group.web.arn : null
+  dynamic "default_action" {
+    for_each = !var.enable_cloudfront && !local.erp_alb_https_enabled ? [1] : []
+    content {
+      type             = "forward"
+      target_group_arn = aws_lb_target_group.web.arn
+    }
+  }
 
-    dynamic "redirect" {
-      for_each = var.alb_certificate_arn == "" ? [] : [1]
-      content {
+  dynamic "default_action" {
+    for_each = var.enable_cloudfront ? [1] : []
+    content {
+      type = "fixed-response"
+      fixed_response {
+        content_type = "text/plain"
+        status_code  = "403"
+        message_body = "Forbidden"
+      }
+    }
+  }
+
+  dynamic "default_action" {
+    for_each = !var.enable_cloudfront && local.erp_alb_https_enabled ? [1] : []
+    content {
+      type = "redirect"
+      redirect {
         port        = "443"
         protocol    = "HTTPS"
         status_code = "HTTP_301"
@@ -723,18 +779,18 @@ resource "aws_lb_listener" "http" {
 }
 
 resource "aws_lb_listener" "https" {
-  count             = var.alb_certificate_arn == "" ? 0 : 1
+  count             = local.erp_alb_https_enabled ? 1 : 0
   load_balancer_arn = aws_lb.web.arn
   port              = 443
   protocol          = "HTTPS"
-  certificate_arn   = var.alb_certificate_arn
+  certificate_arn   = local.erp_alb_certificate_arn
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
 
   lifecycle {
     precondition {
       condition = try(
-        split(":", var.alb_certificate_arn)[3] == var.aws_region &&
-        split(":", var.alb_certificate_arn)[4] == data.aws_caller_identity.current.account_id,
+        split(":", local.erp_alb_certificate_arn)[3] == var.aws_region &&
+        split(":", local.erp_alb_certificate_arn)[4] == data.aws_caller_identity.current.account_id,
         false
       )
       error_message = "El listener HTTPS requiere un certificado ACM de la cuenta y región primarias."

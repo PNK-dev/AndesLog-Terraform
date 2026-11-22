@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 
 function Start-AndeslogReadinessWorker([string]$Url, [int]$DurationSeconds, [int]$IntervalMs = 1000) {
-    if ($DurationSeconds -lt 1 -or $DurationSeconds -gt 1860 -or $IntervalMs -lt 100) {
+    if ($DurationSeconds -lt 1 -or $DurationSeconds -gt 2520 -or $IntervalMs -lt 100) {
         throw 'Intervalo de sondeo inválido.'
     }
     return Start-Job -ArgumentList $Url, $DurationSeconds, $IntervalMs -ScriptBlock {

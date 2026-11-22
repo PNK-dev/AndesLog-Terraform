@@ -1,7 +1,9 @@
 locals {
-  erp_ingest_function_name = "${substr(replace(lower(local.prefix), "-", ""), 0, 12)}-erp-${substr(sha256(var.subscription_id), 0, 8)}"
-  erp_ingest_host_name     = "${substr(replace(lower(var.project), "-", ""), 0, 8)}h${substr(sha256(var.subscription_id), 0, 11)}"
-  erp_event_store_name     = "${substr(replace(lower(var.project), "-", ""), 0, 8)}e${substr(sha256(var.subscription_id), 0, 11)}"
+  erp_ingest_function_name    = "${substr(replace(lower(local.prefix), "-", ""), 0, 12)}-erp-${substr(sha256(var.subscription_id), 0, 8)}"
+  erp_ingest_host_name        = "${substr(replace(lower(var.project), "-", ""), 0, 8)}h${substr(sha256(var.subscription_id), 0, 11)}"
+  erp_event_store_name        = "${substr(replace(lower(var.project), "-", ""), 0, 8)}e${substr(sha256(var.subscription_id), 0, 11)}"
+  erp_p2s_access_enabled      = var.enable_remote_access && var.enable_erp_integration
+  erp_primary_peering_enabled = local.files_dr_sync_enabled || local.erp_p2s_access_enabled
 }
 
 resource "azurerm_virtual_network" "erp_integration" {
@@ -36,27 +38,39 @@ resource "azurerm_subnet" "erp_private_endpoints" {
   virtual_network_name = azurerm_virtual_network.erp_integration[0].name
   address_prefixes     = ["10.30.1.0/27"]
 
-  private_endpoint_network_policies = "Disabled"
+  private_endpoint_network_policies = "NetworkSecurityGroupEnabled"
 }
 
 resource "azurerm_virtual_network_peering" "erp_to_files_primary" {
-  count                     = local.files_dr_sync_enabled ? 1 : 0
+  count                     = local.erp_primary_peering_enabled ? 1 : 0
   name                      = "${local.prefix}-erp-to-files-primary"
   resource_group_name       = azurerm_resource_group.main.name
   virtual_network_name      = azurerm_virtual_network.erp_integration[0].name
   remote_virtual_network_id = azurerm_virtual_network.main.id
 
   allow_virtual_network_access = true
+  use_remote_gateways          = local.erp_p2s_access_enabled
+
+  # Azure only accepts remote gateway use after the primary gateway exists
+  # and the reciprocal peering has enabled gateway transit.
+  depends_on = [
+    azurerm_virtual_network_gateway.main,
+    azurerm_virtual_network_peering.files_primary_to_erp,
+  ]
 }
 
 resource "azurerm_virtual_network_peering" "files_primary_to_erp" {
-  count                     = local.files_dr_sync_enabled ? 1 : 0
+  count                     = local.erp_primary_peering_enabled ? 1 : 0
   name                      = "${local.prefix}-files-primary-to-erp"
   resource_group_name       = azurerm_resource_group.main.name
   virtual_network_name      = azurerm_virtual_network.main.name
   remote_virtual_network_id = azurerm_virtual_network.erp_integration[0].id
 
   allow_virtual_network_access = true
+  allow_gateway_transit        = local.erp_p2s_access_enabled
+
+  # Gateway transit cannot be advertised before the primary gateway is ready.
+  depends_on = [azurerm_virtual_network_gateway.main]
 }
 
 resource "azurerm_virtual_network_peering" "erp_to_files_dr" {
@@ -101,6 +115,19 @@ resource "azurerm_private_dns_zone_virtual_network_link" "erp_blob" {
   private_dns_zone_id  = azurerm_private_dns_zone.erp_blob[0].id
   virtual_network_id   = azurerm_virtual_network.erp_integration[0].id
   registration_enabled = false
+  tags                 = merge(local.common_tags, { Purpose = "erp-private-integration-dns" })
+}
+
+# P2S clients terminate in the primary VNet. Link Blob private DNS there so
+# the client resolves the event account to its private endpoint, while
+# NxDomainRedirect preserves public resolution for unrelated Azure Blob names.
+resource "azurerm_private_dns_zone_virtual_network_link" "erp_blob_vpn" {
+  count                = local.erp_p2s_access_enabled ? 1 : 0
+  name                 = "${local.prefix}-erp-blob-vpn-link"
+  private_dns_zone_id  = azurerm_private_dns_zone.erp_blob[0].id
+  virtual_network_id   = azurerm_virtual_network.main.id
+  registration_enabled = false
+  resolution_policy    = "NxDomainRedirect"
   tags                 = merge(local.common_tags, { Purpose = "erp-private-integration-dns" })
 }
 
@@ -158,6 +185,16 @@ resource "azurerm_storage_account" "erp_events" {
     change_feed_enabled = var.enable_erp_event_archive_replication
   }
   tags = merge(local.common_tags, { Purpose = "erp-event-archive" })
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data && var.enable_erp_integration ? { retained = true } : {}
+  to       = azurerm_storage_account.erp_events[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.erp_event_store_name}"
 }
 
 resource "azurerm_storage_container" "erp_events" {
@@ -165,6 +202,16 @@ resource "azurerm_storage_container" "erp_events" {
   name                  = "erp-events"
   storage_account_id    = azurerm_storage_account.erp_events[0].id
   container_access_type = "private"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_data && var.enable_erp_integration ? { retained = true } : {}
+  to       = azurerm_storage_container.erp_events[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.erp_event_store_name}/blobServices/default/containers/erp-events"
 }
 
 resource "azurerm_private_endpoint" "erp_events_blob" {
@@ -186,6 +233,8 @@ resource "azurerm_private_endpoint" "erp_events_blob" {
     name                 = "default"
     private_dns_zone_ids = [azurerm_private_dns_zone.erp_blob[0].id]
   }
+
+  depends_on = [azurerm_subnet_network_security_group_association.erp_events]
 }
 
 resource "azurerm_user_assigned_identity" "erp_ingest" {
@@ -196,10 +245,29 @@ resource "azurerm_user_assigned_identity" "erp_ingest" {
   tags                = merge(local.common_tags, { Purpose = "erp-event-ingest" })
 }
 
+resource "azurerm_role_definition" "erp_ingest_blob" {
+  count       = var.enable_erp_integration && var.erp_ingest_restricted_role_enabled ? 1 : 0
+  name        = "${local.prefix}-erp-blob-writer-${substr(sha256(var.subscription_id), 0, 8)}"
+  scope       = azurerm_resource_group.main.id
+  description = "Read and write ERP event blobs without container or blob delete."
+
+  permissions {
+    actions = ["Microsoft.Storage/storageAccounts/blobServices/containers/read"]
+    data_actions = [
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action",
+    ]
+  }
+
+  assignable_scopes = [azurerm_resource_group.main.id]
+}
+
 resource "azurerm_role_assignment" "erp_ingest_events" {
   count                = var.enable_erp_integration ? 1 : 0
   scope                = "${azurerm_storage_account.erp_events[0].id}/blobServices/default/containers/${azurerm_storage_container.erp_events[0].name}"
-  role_definition_name = "Storage Blob Data Contributor"
+  role_definition_name = var.erp_ingest_restricted_role_enabled ? null : "Storage Blob Data Contributor"
+  role_definition_id   = var.erp_ingest_restricted_role_enabled ? azurerm_role_definition.erp_ingest_blob[0].role_definition_resource_id : null
   principal_id         = azurerm_user_assigned_identity.erp_ingest[0].principal_id
   principal_type       = "ServicePrincipal"
 
@@ -275,6 +343,9 @@ resource "azurerm_function_app_flex_consumption" "erp_ingest" {
   tags = merge(local.common_tags, { Purpose = "erp-event-ingest" })
   depends_on = [
     azurerm_private_dns_zone_virtual_network_link.erp_blob,
+    azurerm_private_endpoint.erp_events_blob,
+    azurerm_private_endpoint.files,
+    azurerm_private_endpoint.files_dr,
     azurerm_role_assignment.erp_ingest_events,
     azurerm_role_assignment.erp_ingest_monitoring,
     azurerm_virtual_network_peering.erp_to_files_primary,

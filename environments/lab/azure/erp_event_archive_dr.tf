@@ -44,6 +44,16 @@ resource "azurerm_storage_account" "erp_archive_dr" {
     versioning_enabled = true
   }
   tags = merge(local.common_tags, { Purpose = "erp-event-archive-regional-copy" })
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_optional_data && local.erp_event_archive_dr_enabled ? { retained = true } : {}
+  to       = azurerm_storage_account.erp_archive_dr[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.erp_event_archive_dr_name}"
 }
 
 resource "azurerm_storage_container" "erp_archive_dr" {
@@ -51,6 +61,16 @@ resource "azurerm_storage_container" "erp_archive_dr" {
   name                  = "erp-events-replica"
   storage_account_id    = azurerm_storage_account.erp_archive_dr[0].id
   container_access_type = "private"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_optional_data && local.erp_event_archive_dr_enabled ? { retained = true } : {}
+  to       = azurerm_storage_container.erp_archive_dr[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.erp_event_archive_dr_name}/blobServices/default/containers/erp-events-replica"
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "erp_archive_dr" {

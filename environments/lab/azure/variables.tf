@@ -62,6 +62,12 @@ variable "enable_erp_integration" {
   default     = false
 }
 
+variable "erp_ingest_restricted_role_enabled" {
+  description = "Usa un rol Blob personalizado sin permiso de borrado para la Function ERP. Requiere permiso para crear y asignar roles."
+  type        = bool
+  default     = true
+}
+
 variable "enable_erp_event_archive_replication" {
   description = "Experimental: replica el archivo Blob de eventos ERP a otra región. No habilita failover ni garantiza RPO."
   type        = bool
@@ -235,9 +241,42 @@ variable "azure_files_quota_gb" {
 }
 
 variable "create_files_storage_account" {
-  description = "Crea una nueva cuenta Azure Files ZRS y share. Déjalo false para conectar el share existente sin importarlo ni administrarlo."
+  description = "Crea una nueva cuenta Azure Files ZRS y share. Desactívalo solo para adoptar una cuenta retenida que ya exista."
+  type        = bool
+  default     = true
+}
+
+variable "adopt_retained_data" {
+  description = "Importa las cuentas y los recursos de datos conservados tras una baja anterior. Úsalo solo si todos los recursos declarados existen en esta suscripción."
   type        = bool
   default     = false
+}
+
+variable "adopt_retained_optional_data" {
+  description = "Importa además los contenedores de auditoría/checkpoint y archivo regional experimental cuando sus funciones estaban habilitadas antes de la baja."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.adopt_retained_optional_data || var.adopt_retained_data
+    error_message = "La importación de datos opcionales requiere también adopt_retained_data."
+  }
+}
+
+variable "files_private_endpoint_ip" {
+  description = "IP fija del Private Endpoint principal de Azure Files dentro de 10.20.11.0/24."
+  type        = string
+  default     = "10.20.11.4"
+
+  validation {
+    condition = try(
+      var.files_private_endpoint_ip == cidrhost("10.20.11.0/24", tonumber(split(".", var.files_private_endpoint_ip)[3])) &&
+      tonumber(split(".", var.files_private_endpoint_ip)[3]) >= 4 &&
+      tonumber(split(".", var.files_private_endpoint_ip)[3]) <= 254,
+      false
+    )
+    error_message = "La IP debe ser una IPv4 utilizable entre 10.20.11.4 y 10.20.11.254."
+  }
 }
 
 variable "existing_files_storage_account_name" {

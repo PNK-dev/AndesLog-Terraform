@@ -15,7 +15,7 @@ param(
     [ValidateRange(1, 30)]
     [int]$TimeoutMinutes = 10,
     [string]$ExpectedHcpOrganization = 'AndesLog',
-    [string]$ExpectedAwsAccount = '406197219647'
+    [string]$ExpectedAwsAccount = '740512966122'
 )
 
 Set-StrictMode -Version Latest
@@ -72,6 +72,13 @@ function WaitFunctionState([string]$Expected, [int]$Seconds = 300) {
         Start-Sleep -Seconds 5
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Azure Function no confirmó estado $Expected dentro de $Seconds segundos. Último estado: $state."
+}
+
+function AssertErpPublicUrl([string]$Url, [string]$ExternalDomain, [bool]$ExternalTlsEnabled) {
+    if ($Url -match '^https://[a-z0-9-]+\.cloudfront\.net$' -or $Url -match '^http://[a-z0-9.-]+\.elb\.amazonaws\.com$') { return }
+    if ($ExternalTlsEnabled -and $ExternalDomain -match '^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -and
+        $Url -ceq "https://$ExternalDomain") { return }
+    throw 'URL ERP inesperada.'
 }
 
 function InvokeSsm([string]$InstanceId, [string]$Image, [string]$Operation, [string]$EventId = '') {
@@ -165,7 +172,14 @@ try {
     $script:functionName = TfOutput $azureRoot 'erp_event_function_name'
     if (-not $script:resourceGroup -or -not $script:functionName) { throw 'Terraform no devolvió el Resource Group o la Function de ingestión.' }
 
-    $alb = TfOutput $awsRoot 'alb_dns_name'
+    $erpUrl = TfOutput $awsRoot 'erp_public_url'
+    $externalDomain = ''
+    $externalEnabled = $false
+    if ($erpUrl -notmatch '^https://[a-z0-9-]+\.cloudfront\.net$' -and $erpUrl -notmatch '^http://[a-z0-9.-]+\.elb\.amazonaws\.com$') {
+        $externalEnabled = (TfOutput $awsRoot 'external_erp_https_enabled') -eq 'true'
+        if ($externalEnabled) { $externalDomain = TfOutput $awsRoot 'external_erp_certificate_domain' }
+    }
+    AssertErpPublicUrl $erpUrl $externalDomain $externalEnabled
     $image = "$(TfOutput $awsRoot 'web_ecr_repository_url'):$(TfOutput $awsRoot 'web_erp_image_tag')"
     $groupName = TfOutput $awsRoot 'web_auto_scaling_group_name'
     $instances = AwsJson @('autoscaling', 'describe-auto-scaling-groups', '--auto-scaling-group-names', $groupName, '--query', "AutoScalingGroups[0].Instances[?LifecycleState=='InService' && HealthStatus=='Healthy'].InstanceId", '--output', 'json')
@@ -176,7 +190,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "No se pudo consultar Systems Manager: $ssmStatus" }
     if ($ssmStatus -ne 'Online') { throw 'El nodo ERP no está Online en Systems Manager; no se interrumpió Azure.' }
 
-    $healthUrl = "http://$alb/api/health/ready"
+    $healthUrl = "$erpUrl/api/health/ready"
     $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 10
     if ($health.status -ne 'ready' -or $health.database -ne 'ok') { throw 'La prueba previa de readiness falló; no se interrumpió Azure.' }
     if ((GetFunctionState) -ne 'Running') { throw 'Azure Function no está Running antes de la prueba.' }

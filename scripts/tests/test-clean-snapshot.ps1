@@ -36,7 +36,7 @@ try {
                 # stanza in this disposable copy so it uses an empty local state.
                 $versionsPath = Join-Path (Get-Location).Path 'versions.tf'
                 $versions = [IO.File]::ReadAllText($versionsPath)
-                $pattern = '(?ms)^\s*cloud\s*\{\s*workspaces\s*\{\s*name\s*=\s*"andeslog-lab-azure"\s*\}\s*\}\s*'
+                $pattern = '(?ms)^\s*cloud\s*\{\s*workspaces\s*\{\s*name\s*=\s*"andeslog-lab-azure-fdd833d2"\s*\}\s*\}\s*'
                 $withoutCloud = ([regex]::new($pattern)).Replace($versions, "`n", 1)
                 if ($withoutCloud -ceq $versions) { throw 'No se encontró el bloque HCP de la copia temporal.' }
                 [IO.File]::WriteAllText($versionsPath, $withoutCloud, (New-Object Text.UTF8Encoding($false)))

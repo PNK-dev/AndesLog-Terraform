@@ -2,7 +2,13 @@ mock_provider "azurerm" {}
 mock_provider "random" {}
 
 variables {
-  subscription_id = "00000000-0000-0000-0000-000000000001"
+  subscription_id              = "00000000-0000-0000-0000-000000000001"
+  enable_remote_access         = false
+  create_files_storage_account = true
+  enable_erp_integration       = false
+  enable_files_dr_replica      = false
+  enable_tailscale_files_test  = false
+  enable_tailscale_router      = false
 }
 
 run "archive_replication_disabled_by_default" {

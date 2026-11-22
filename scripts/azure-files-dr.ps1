@@ -16,7 +16,7 @@ param(
     [string]$Action,
     [switch]$Execute,
     [string]$ExpectedHcpOrganization = 'AndesLog',
-    [string]$ExpectedAzureSubscription = '75b45f81-0930-4278-8fd9-896cec6eebe1'
+    [string]$ExpectedAzureSubscription = 'fdd833d2-a0d8-4af0-a8d6-efa6d6ce5912'
 )
 
 Set-StrictMode -Version Latest
@@ -57,13 +57,13 @@ function ApplyFilesDrPlan([string]$PlanAction) {
     $planPath = Join-Path ([IO.Path]::GetTempPath()) ("andeslog-files-dr-{0}.tfplan" -f [guid]::NewGuid().ToString('N'))
     Push-Location $azureRoot
     try {
-        & terraform plan -input=false -no-color "-out=$planPath"
+        & terraform plan -parallelism=1 -input=false -no-color "-out=$planPath"
         if ($LASTEXITCODE -ne 0) { throw 'No se pudo generar el plan Azure.' }
         $rawPlan = & terraform show -json $planPath 2>$null
         if ($LASTEXITCODE -ne 0) { throw 'No se pudo inspeccionar el plan Azure de forma segura.' }
         Assert-AndeslogFilesDrPlan (($rawPlan | Out-String)) $PlanAction
         $script:applyStarted = $true
-        & terraform apply -input=false -no-color $planPath
+        & terraform apply -parallelism=1 -input=false -no-color $planPath
         if ($LASTEXITCODE -ne 0) { throw 'Terraform falló al aplicar el plan validado; puede haber cambios parciales.' }
     } finally {
         Pop-Location

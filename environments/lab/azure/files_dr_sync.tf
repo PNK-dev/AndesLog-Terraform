@@ -8,6 +8,16 @@ resource "azurerm_storage_container" "files_dr_checkpoint" {
   name                  = "files-dr-checkpoints"
   storage_account_id    = azurerm_storage_account.erp_events[0].id
   container_access_type = "private"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+import {
+  for_each = var.adopt_retained_optional_data && local.files_dr_checkpoint_enabled ? { retained = true } : {}
+  to       = azurerm_storage_container.files_dr_checkpoint[0]
+  id       = "/subscriptions/${var.subscription_id}/resourceGroups/${local.prefix}-rg/providers/Microsoft.Storage/storageAccounts/${local.erp_event_store_name}/blobServices/default/containers/files-dr-checkpoints"
 }
 
 resource "azurerm_role_assignment" "files_dr_checkpoint" {
@@ -37,6 +47,8 @@ resource "azurerm_role_assignment" "files_dr_sync_primary" {
   principal_id         = azurerm_user_assigned_identity.files_dr_sync[0].principal_id
   principal_type       = "ServicePrincipal"
   description          = "Read-only OAuth access for the scheduled Azure Files DR mirror."
+
+  depends_on = [azurerm_storage_share.corporate]
 }
 
 resource "azurerm_role_assignment" "files_dr_sync_secondary" {
